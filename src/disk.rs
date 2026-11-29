@@ -3,7 +3,7 @@ use crate::toolchain::ToolchainManager;
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -109,14 +109,24 @@ impl<'a> DiskManager<'a> {
 
     fn ucp_image(&self) -> Result<PathBuf> {
         let emulator = &self.config.target.emulator;
-        if matches!(emulator.as_str(), "68knano" | "v68" | "tiny68k") {
+        if matches!(emulator.as_str(), "v68" | "tiny68k") {
             bail!("Disk commands require a raw FUZIX filesystem image; {emulator} uses an IDE disk image");
         }
         self.toolchain.ensure_sdk()?;
-        if !self.root_image_path(emulator).is_file() {
-            self.ensure_images(emulator, None)?;
+        let root = self.root_image_path(emulator);
+        if !root.is_file() {
+            let package = if emulator == "68knano" {
+                Some(self.toolchain.ensure_emulator(emulator)?)
+            } else {
+                None
+            };
+            self.ensure_images(emulator, package.as_deref())?;
         }
-        Ok(fs::canonicalize(self.root_image_path(emulator))?)
+        let root = fs::canonicalize(root)?;
+        if emulator == "68knano" {
+            return nano_root_partition(root);
+        }
+        Ok(root)
     }
 
     fn run_ucp(&self, image: &Path, cwd: &Path, script: &str) -> Result<String> {
@@ -142,6 +152,35 @@ impl<'a> DiskManager<'a> {
         }
         Ok(stdout.into_owned())
     }
+}
+
+fn nano_root_partition(image: PathBuf) -> Result<PathBuf> {
+    const SECTOR_SIZE: u64 = 512;
+    let mut disk = fs::File::open(&image)?;
+    let mut mbr = [0; SECTOR_SIZE as usize];
+    disk.read_exact(&mut mbr)?;
+    let mut ide_header_size = 0;
+    if mbr.starts_with(b"1DED15C0") {
+        disk.read_exact(&mut mbr)?;
+        disk.read_exact(&mut mbr)?;
+        ide_header_size = 2 * SECTOR_SIZE;
+    }
+    // The 68K Nano boots from partition 1. ucp adds the virtual IDE header offset itself.
+    let start = u64::from(u32::from_le_bytes([mbr[454], mbr[455], mbr[456], mbr[457]]));
+    let sectors = u64::from(u32::from_le_bytes([mbr[458], mbr[459], mbr[460], mbr[461]]));
+    let partition_end = ide_header_size + (start + sectors) * SECTOR_SIZE;
+    if mbr[510..] != [0x55, 0xAA] || mbr[450] == 0 || start == 0 || sectors == 0
+        || partition_end > disk.metadata()?.len()
+    {
+        bail!("Invalid 68K Nano root partition in {}", image.display());
+    }
+    if partition_end > i32::MAX as u64 {
+        bail!("68K Nano root partition exceeds ucp's offset limit");
+    }
+    let offset = start * SECTOR_SIZE;
+    let mut image = image.into_os_string();
+    image.push(format!(":{offset}"));
+    Ok(PathBuf::from(image))
 }
 
 fn validate_ucp_token(token: &str, max_len: usize) -> Result<()> {

@@ -1,3 +1,4 @@
+use crate::config::TargetConfig;
 use colored::Colorize;
 
 struct EmulatorInfo {
@@ -10,12 +11,12 @@ const EMULATORS: &[EmulatorInfo] = &[
     EmulatorInfo {
         name: "cpmsim",
         cpu: "8080 / Z80 (8-bit)",
-        description: "z80pack simulator (default for the bundled 8080 SDK)",
+        description: "z80pack simulator (Z80 by default, also supports 8080 builds)",
     },
     EmulatorInfo {
         name: "68knano",
-        cpu: "68000 (32-bit)",
-        description: "68K Nano single-board computer (run and shell)",
+        cpu: "68000 / 68010 / 68020",
+        description: "68K Nano single-board computer (Motorola GCC SDK)",
     },
     EmulatorInfo {
         name: "v68",
@@ -71,15 +72,16 @@ pub fn execute() {
 
     for emu in EMULATORS {
         let package = match emu.name {
-            "cpmsim" | "v68" => "included",
-            "68knano" | "tiny68k" => "optional",
+            "cpmsim" | "68knano" | "v68" => "included",
+            "tiny68k" => "optional",
             _ => "not included",
         };
         println!("{:<14} {:<20} {:<14} {}", emu.name.bold(), emu.cpu, package, emu.description);
     }
 
-    println!("\nSet in fuzix.toml:");
+    let target = TargetConfig::default();
+    println!("\nDefaults in fuzix.toml:");
     println!("  {}", "[target]".cyan());
-    println!("  emulator = \"cpmsim\"");
-    println!("  cpu = \"8080\"");
+    println!("  emulator = \"{}\"", target.emulator);
+    println!("  cpu = \"{}\"", target.cpu);
 }

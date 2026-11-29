@@ -68,17 +68,44 @@ impl ToolchainManager {
         self.check_sdk(&sdk)
     }
 
-    fn check_sdk(&self, directory: &Path) -> Result<()> {
-        let platform = fs::read_to_string(directory.join("platform"))
-            .context("The SDK platform file is missing")?;
-        if platform.trim() != self.arch {
-            bail!("The SDK is for {}, but this binary is running on {}", platform.trim(), self.arch);
+    pub fn ensure_m68k_sdk(&self) -> Result<PathBuf> {
+        let sdk = self.base_dir.join("sdk-packages").join(self.arch).join("m68k").join(SDK_RELEASE);
+        let required = &[
+            "bin/m68k-elf-gcc", "bin/fuzix-m68k-cc", "fuzix/tools/elf2aout",
+            "fuzix/elf2flt.ld", "fuzix/include/stdio.h", "fuzix/include/68000/stdint.h",
+            "fuzix/libs/crt0_68000.o", "fuzix/libs/libc68000.a",
+        ];
+        if !sdk.is_dir() {
+            let asset = format!("fuzix-sdk-m68k-{}.tar.gz", self.arch);
+            install_directory(&sdk, |work| {
+                let response = request_asset(SDK_REPO, SDK_RELEASE, &asset)
+                    .with_context(|| format!("Could not download the Motorola SDK package {asset}"))?;
+                unpack_asset(response, &asset, work)?;
+                self.check_platform(work)?;
+                require_files(work, required)
+            })?;
         }
+        self.check_platform(&sdk)?;
+        require_files(&sdk, required)?;
+        Ok(sdk)
+    }
+
+    fn check_sdk(&self, directory: &Path) -> Result<()> {
+        self.check_platform(directory)?;
         require_files(directory, &[
             "toolchain/bin/fcc-relocatable", "toolchain/bin/make", "toolchain/lib/8080/lib8080.a",
             "fuzix/include/stdio.h", "fuzix/libs/crt0_8080.o", "fuzix/libs/libc8080.a",
             "fuzix/tools/binman85", "fuzix/ucp", "fuzix/images/boot.dsk", "fuzix/images/hd-fuzix.dsk",
         ])
+    }
+
+    fn check_platform(&self, directory: &Path) -> Result<()> {
+        let platform = fs::read_to_string(directory.join("platform"))
+            .context("The SDK platform file is missing")?;
+        if platform.trim() != self.arch {
+            bail!("The SDK is for {}, but this binary is running on {}", platform.trim(), self.arch);
+        }
+        Ok(())
     }
 
     pub fn ensure_emulator(&self, name: &str) -> Result<PathBuf> {

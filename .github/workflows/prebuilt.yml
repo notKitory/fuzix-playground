@@ -22,9 +22,9 @@ jobs:
 
     env:
       FUZIX_REF: v0.4
-      FUZIX_REPO: https://github.com/EtchedPixels/FUZIX.git
-      FUZIX_BINTOOLS_REPO: https://github.com/EtchedPixels/Fuzix-Bintools.git
-      FUZIX_FCC_REPO: https://github.com/EtchedPixels/Fuzix-Compiler-Kit.git
+      FUZIX_REPO: https://codeberg.org/EtchedPixels/FUZIX.git
+      FUZIX_BINTOOLS_REPO: https://codeberg.org/EtchedPixels/Fuzix-Bintools.git
+      FUZIX_FCC_REPO: https://codeberg.org/EtchedPixels/Fuzix-Compiler-Kit.git
       FUZIX_IMAGE_BASE: https://fuzix.org/downloads/0.4/z80pack
 
     steps:
@@ -121,6 +121,9 @@ jobs:
 
           test -x "$sdk/toolchain/bin/fcc-relocatable"
           test -x "$sdk/toolchain/bin/make"
+          test -x "$sdk/toolchain/bin/asz80"
+          test -x "$sdk/toolchain/bin/ldz80"
+          test -s "$sdk/toolchain/lib/z80/libz80.a"
           test -x "$sdk/fuzix/tools/binman85"
           test -x "$sdk/fuzix/ucp"
           test -s "$sdk/fuzix/libs/crt0_8080.o"
@@ -134,6 +137,56 @@ jobs:
             fi
           fi
           tar -C "$sdk" -czf "dev-dist/fuzix-sdk-$arch.tar.gz" platform toolchain fuzix
+
+      - name: Build and package Motorola 68k SDK
+        run: |
+          set -eux
+          root="$PWD/work"
+          sdk="$root/sdk-m68k"
+          fuzix="$root/src/FUZIX-m68k"
+          arch="${{ matrix.arch }}"
+          jobs=$(getconf _NPROCESSORS_ONLN)
+          binutils=binutils-2.47
+          gcc=gcc-16.2.0
+
+          mkdir -p "$root/src" "$root/build-binutils" "$root/build-gcc" "$fuzix" "$sdk"
+          cd "$root/src"
+          curl -fL --retry 3 -O "https://ftp.gnu.org/gnu/binutils/$binutils.tar.bz2"
+          curl -fL --retry 3 -O "https://ftp.gnu.org/gnu/gcc/$gcc/$gcc.tar.xz"
+          printf '%s  %s\n' 3068128c75cda9f898ccb4211d360246e8e195ffcc9dfb655b23ae23a54800e8 "$binutils.tar.bz2" \
+            e6738e29597f733270731aa90600f37ffdc045079dfc27ec7e8192cc81085c3e "$gcc.tar.xz" | shasum -a 256 -c
+          tar -xf "$binutils.tar.bz2"
+          tar -xf "$gcc.tar.xz"
+          (cd "$gcc" && ./contrib/download_prerequisites --no-isl)
+
+          cd "$root/build-binutils"
+          CFLAGS=-O2 CXXFLAGS=-O2 "$root/src/$binutils/configure" --target=m68k-elf --prefix="$sdk" \
+            --disable-nls --disable-werror --disable-shared --disable-gprofng --without-zstd
+          make -j "$jobs" MAKEINFO=true all-binutils all-gas all-ld
+          make MAKEINFO=true install-binutils install-gas install-ld
+          export PATH="$sdk/bin:$PATH"
+
+          cd "$root/build-gcc"
+          CFLAGS=-O2 CXXFLAGS=-O2 "$root/src/$gcc/configure" --target=m68k-elf --prefix="$sdk" \
+            --with-cpu=68000 --without-headers --enable-languages=c --disable-bootstrap \
+            --disable-multilib --disable-threads --disable-shared --disable-nls --disable-lto --disable-werror \
+            --disable-libssp --disable-libatomic --disable-libgomp --disable-libquadmath --without-zstd
+          make -j "$jobs" MAKEINFO=true all-gcc all-target-libgcc
+          make MAKEINFO=true install-gcc install-target-libgcc
+
+          git -C "$root/src/FUZIX" archive HEAD | tar -x -C "$fuzix"
+          make -C "$fuzix/Standalone" elf2aout
+          make -C "$fuzix/Library" tools/syscall_68000 tools/liberror
+          make -C "$fuzix/Library/libs" -f Makefile.68000 CC='m68k-elf-gcc -std=gnu11'
+
+          mkdir -p "$sdk/fuzix/include" "$sdk/fuzix/libs" "$sdk/fuzix/tools"
+          cp -a "$fuzix/Library/include/." "$sdk/fuzix/include/"
+          cp -L "$fuzix/Library/libs/"lib*68000.a "$fuzix/Library/libs/"crt0*68000.o "$sdk/fuzix/libs/"
+          cp "$fuzix/Library/elf2flt.ld" "$sdk/fuzix/"
+          install -m 755 "$fuzix/Standalone/elf2aout" "$sdk/fuzix/tools/elf2aout"
+          install -m 755 "$GITHUB_WORKSPACE/scripts/fuzix-m68k-cc" "$sdk/bin/fuzix-m68k-cc"
+          printf '%s\n' "$arch" > "$sdk/platform"
+          tar -C "$sdk" -czf "$GITHUB_WORKSPACE/dev-dist/fuzix-sdk-m68k-$arch.tar.gz" .
 
       - name: Build and package CLI
         run: |
@@ -196,7 +249,7 @@ jobs:
           fi
           make -C z80pack/cpmsim/srctools
 
-          git clone --depth 1 https://github.com/EtchedPixels/Virtual68.git Virtual68
+          git clone --depth 1 https://codeberg.org/EtchedPixels/Virtual68.git Virtual68
           make -C Virtual68
           git clone --depth 1 https://codeberg.org/EtchedPixels/EmulatorKit.git EmulatorKit
           make -C EmulatorKit 68knano

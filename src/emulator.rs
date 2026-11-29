@@ -302,7 +302,7 @@ impl<'a> EmulatorRunner<'a> {
 fn halted(output: &str) -> bool {
     output.lines().any(|line| {
         let line = line.trim();
-        let line = line.strip_prefix("# ").or_else(|| line.strip_prefix("$ ")).unwrap_or(line);
+        let line = line.trim_start_matches("# ").trim_start_matches("$ ");
         matches!(line, "Halted." | "System halted" | "System halted.")
     })
 }

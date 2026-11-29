@@ -4,7 +4,7 @@
 
 `fuzix` is a modern, native CLI developer tool and SDK for developing, compiling, and testing applications for **FUZIX OS**.
 
-The CLI is available for macOS Apple Silicon and Linux x86-64/ARM64. The SDK includes FCC, GNU Make, FUZIX headers and libraries, `ucp`, and the default 8080 disk images.
+The CLI is available for macOS Apple Silicon and Linux x86-64/ARM64. The standard SDK includes FCC for Z80 and 8080, GNU Make, FUZIX headers and libraries, `ucp`, and the `cpmsim` disk images. The Motorola SDK uses a separate `m68k-elf-gcc` toolchain.
 
 ---
 
@@ -12,7 +12,7 @@ The CLI is available for macOS Apple Silicon and Linux x86-64/ARM64. The SDK inc
 
 Download `fuzix-cli-<platform>.tar.gz` and unpack the `fuzix` binary into a directory on `PATH`. The installed CLI needs no Docker, Rust, or host C compiler. [GitHub Releases](https://github.com/notKitory/fuzix-sh/releases/tag/prebuilt-latest)
 
-On the first `build`, `disk`, or `test`, the `fuzix` binary downloads `fuzix-sdk-<platform>.tar.gz` from the `prebuilt-latest` release and extracts it into `~/.fuzix/sdk-packages`. `run` and `shell` also fetch the SDK if they need the default `cpmsim` disk images. The selected emulator is downloaded separately on first launch. Commands can run offline once the required packages are cached.
+The CLI downloads SDK packages on demand from the `prebuilt-latest` release and caches them under `~/.fuzix/sdk-packages`. `fuzix-sdk-<platform>.tar.gz` supplies FCC, GNU Make and the disk tools. `fuzix-sdk-m68k-<platform>.tar.gz` supplies GCC, binutils and the FUZIX libraries for Motorola 68k. The selected emulator is downloaded separately on first launch. Commands can run offline once the required packages are cached.
 
 ### From source
 
@@ -30,7 +30,7 @@ Building the CLI from source does not require the SDK archive.
 ```bash
 fuzix init --name my-app
 ```
-This generates `fuzix.toml` and a template `hello.c`.
+This generates `fuzix.toml` and a template `hello.c` for Z80 and `cpmsim`. To develop on 68K Nano, use `fuzix init --name my-app --cpu 68020` instead.
 
 ### 2. Build C source
 ```bash
@@ -46,7 +46,7 @@ fuzix test hello.c arg1 arg2
 ```bash
 fuzix shell
 ```
-For the default image, enter `0` at `bootdev:` and log in as `root`. Press `Ctrl-]` or type `shutdown` to exit the emulator.
+Enter `0` at `bootdev:` for `cpmsim`, or `1` for 68K Nano. Log in as `root`. Press `Ctrl-]` or type `shutdown` to exit the emulator.
 
 ---
 
@@ -76,7 +76,7 @@ version = "0.1.0"
 source = "hello.c"
 
 [target]
-cpu = "8080"
+cpu = "z80"
 emulator = "cpmsim"
 timeout = 45
 
@@ -97,8 +97,9 @@ release = "latest"
 
 | Target | Available workflow |
 | --- | --- |
-| `8080` / `cpmsim` | Default SDK target. Build C programs, list and copy files on the image, run programs, or open an interactive shell. |
-| `68000` / `68knano` | Run commands already present in the guest or open an interactive shell when the emulator is included. At `bootdev:` in an interactive session, enter `1`. The IDE image requires different disk tools, and the bundle has no 68000 C runtime. |
+| `z80` / `cpmsim` | Default target. Build C programs with FCC, copy them to the image, and run them. |
+| `8080` / `cpmsim` | Build and run programs using the Intel 8080 instruction set. |
+| `68000`, `68010`, `68020` / `68knano` | Build with the Motorola SDK, copy files to the first partition, and run programs. At `bootdev:`, enter `1`. |
 | `v68` | Experimental. The bundled image boots interactively with `b` at `>` and `2` at `bootdev:`. Automated execution remains incomplete. |
 | `tiny68k` | Experimental. The boot and development workflow is unverified. |
 | Other EmulatorKit targets | Listed for reference. The prebuilt release does not include their emulators or images. |

@@ -31,10 +31,10 @@ enum Commands {
         /// Project name
         #[arg(short, long)]
         name: Option<String>,
-        /// Target CPU (e.g. 68000, 8080, z80, 6809)
+        /// Target CPU (Z80 by default, or inferred from the emulator)
         #[arg(short, long)]
         cpu: Option<String>,
-        /// Target emulator (e.g. v68, tiny68k, rc2014, cpmsim)
+        /// Target emulator (e.g. cpmsim or 68knano)
         #[arg(short, long)]
         emulator: Option<String>,
     },

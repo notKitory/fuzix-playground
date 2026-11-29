@@ -43,8 +43,12 @@ int main(int argc, char **argv) {
     println!("  Target CPU:      {}", config.target.cpu.cyan());
     println!("  Target Emulator: {}", config.target.emulator.cyan());
     println!("\nNext steps:");
-    println!("  {} fuzix build hello.c", "•".bold());
-    println!("  {} fuzix test hello.c", "•".bold());
+    if matches!(config.target.cpu.as_str(), "8080" | "z80") || config.target.is_m68k() {
+        println!("  {} fuzix build hello.c", "•".bold());
+    }
+    if config.target.supports_test() {
+        println!("  {} fuzix test hello.c", "•".bold());
+    }
     println!("  {} fuzix shell", "•".bold());
 
     Ok(())

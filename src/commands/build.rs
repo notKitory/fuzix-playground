@@ -11,7 +11,9 @@ pub fn execute(
     config: &FuzixConfig,
     toolchain: &ToolchainManager,
 ) -> Result<PathBuf> {
-    toolchain.ensure_sdk()?;
+    if make_targets.is_some() || !config.target.is_m68k() {
+        toolchain.ensure_sdk()?;
+    }
     let compiler = Compiler::new(config, toolchain);
 
     if let Some(targets) = make_targets {

@@ -8,6 +8,7 @@ pub const CONFIG_FILE_NAME: &str = "fuzix.toml";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FuzixConfig {
     pub project: ProjectConfig,
+    #[serde(default)]
     pub target: TargetConfig,
     #[serde(default)]
     pub disk: DiskConfig,
@@ -52,7 +53,9 @@ impl TargetConfig {
     pub fn select(cpu: Option<String>, emulator: Option<String>) -> Self {
         let cpu = cpu.unwrap_or_else(|| {
             match emulator.as_deref() {
-                Some("68knano" | "v68" | "tiny68k") => "68000",
+                Some("68knano") => "68020",
+                Some("v68" | "tiny68k") => "68000",
+                None | Some("cpmsim") => "z80",
                 _ => "8080",
             }
             .to_string()
@@ -65,6 +68,24 @@ impl TargetConfig {
             .to_string()
         });
         Self { cpu, emulator, timeout: default_timeout() }
+    }
+
+    pub fn is_m68k(&self) -> bool {
+        matches!(self.cpu.as_str(), "68000" | "68010" | "68020")
+    }
+
+    pub fn supports_test(&self) -> bool {
+        match self.emulator.as_str() {
+            "cpmsim" => matches!(self.cpu.as_str(), "8080" | "z80"),
+            "68knano" => self.is_m68k(),
+            _ => false,
+        }
+    }
+}
+
+impl Default for TargetConfig {
+    fn default() -> Self {
+        Self::select(None, None)
     }
 }
 
@@ -134,7 +155,7 @@ impl Default for FuzixConfig {
                 version: default_version(),
                 source: default_source(),
             },
-            target: TargetConfig::select(None, None),
+            target: TargetConfig::default(),
             disk: DiskConfig::default(),
             emulators: EmulatorConfig::default(),
         }

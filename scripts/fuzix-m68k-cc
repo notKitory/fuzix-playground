@@ -1,0 +1,47 @@
+#!/bin/bash
+set -e
+
+sdk=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+compiler="$sdk/bin/m68k-elf-gcc"
+original=("$@")
+link_args=()
+output=a.out
+
+if [[ $# -eq 0 ]]; then
+    exec "$compiler"
+fi
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -c|-S|-E|-M|-MM|-fsyntax-only|--version|--help|-dump*|-print*)
+            exec "$compiler" "${original[@]}"
+            ;;
+        -o)
+            if [[ $# -lt 2 ]]; then
+                echo 'fuzix-m68k-cc: missing output path' >&2
+                exit 1
+            fi
+            output=$2
+            shift
+            ;;
+        -o?*) output=${1:2} ;;
+        -s) ;; # elf2aout drops ELF symbols after consuming the relocation records.
+        *) link_args+=("$1") ;;
+    esac
+    shift
+done
+
+if [[ -d "$output" ]]; then
+    echo "fuzix-m68k-cc: output is a directory: $output" >&2
+    exit 1
+fi
+work=$(mktemp -d "$(dirname -- "$output")/.fuzix-m68k.XXXXXX")
+trap 'rm -f -- "$work/program.elf" "$work/program"; rmdir -- "$work"' EXIT
+
+# The 68000 multilib already uses soft float and works on every 68k target.
+libgcc=$("$compiler" -m68000 -print-libgcc-file-name)
+"$compiler" -nostdlib -static -msoft-float \
+    -Xlinker --emit-relocs -Xlinker -T -Xlinker "$sdk/fuzix/elf2flt.ld" \
+    -Xlinker --start-group "${link_args[@]}" "$libgcc" -Xlinker --end-group -o "$work/program.elf"
+"$sdk/fuzix/tools/elf2aout" -s 8192 -o "$work/program" "$work/program.elf"
+mv -f -- "$work/program" "$output"

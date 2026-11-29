@@ -15,12 +15,14 @@ pub fn execute(
     config: &FuzixConfig,
     toolchain: &ToolchainManager,
 ) -> Result<u8> {
-    if emulator_override.as_deref().unwrap_or(&config.target.emulator) != "cpmsim" {
-        anyhow::bail!("fuzix test requires the cpmsim disk image and an 8080 target");
-    }
     let mut effective_config = config.clone();
-    effective_config.target.emulator = "cpmsim".to_string();
+    if let Some(emulator) = emulator_override {
+        effective_config.target.emulator = emulator;
+    }
     let config = &effective_config;
+    if !config.target.supports_test() {
+        anyhow::bail!("fuzix test requires 8080 or Z80 with cpmsim, or a Motorola 68k CPU with 68knano");
+    }
     let src_path = source.unwrap_or_else(|| PathBuf::from(&config.project.source));
     let binary = build::execute(Some(src_path), None, None, config, toolchain)?;
 
@@ -45,7 +47,7 @@ pub fn execute(
         fuzix_dest,
         args,
         verbose,
-        emulator_override,
+        None,
         config,
         toolchain,
     )?;
