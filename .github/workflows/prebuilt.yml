@@ -67,6 +67,9 @@ jobs:
           git clone --depth 1 "$FUZIX_FCC_REPO" "$root/src/Fuzix-Compiler-Kit"
           if [ "$(uname -s)" = "Darwin" ]; then
             find "$root/src/Fuzix-Compiler-Kit" -name Makefile -exec sed -i.bak 's/-lbsd//g' {} +
+            # Use a Mach-O archive for the host emulator. GNU ar is needed for FUZIX target libraries.
+            sed -i.bak 's|ar r $(LIBNAME) $(OBJS)|/usr/bin/libtool -static -o $(LIBNAME) $(OBJS)|' \
+              "$root/src/Fuzix-Compiler-Kit/test/lib65c816/src/Makefile"
           else
             sed -i 's/-o cpp -lbsd/-o cpp -Wl,-Bstatic -lbsd -lmd -Wl,-Bdynamic/' \
               "$root/src/Fuzix-Compiler-Kit/Preprocessor/Makefile"
