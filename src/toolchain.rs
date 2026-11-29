@@ -1,17 +1,23 @@
 use anyhow::{bail, Context, Result};
-use colored::Colorize;
 use flate2::read::GzDecoder;
 use indicatif::{ProgressBar, ProgressStyle};
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
-use std::io::Read;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::process;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tar::Archive;
 
+const SDK_REPO: &str = "notKitory/fuzix-sh";
+const SDK_RELEASE: &str = "prebuilt-latest";
+
 pub struct ToolchainManager {
-    pub base_dir: PathBuf,
-    pub arch: String,
-    pub repo: String,
-    pub release: String,
+    base_dir: PathBuf,
+    arch: &'static str,
+    repo: String,
+    release: String,
+    emulator_cache: PathBuf,
 }
 
 impl ToolchainManager {
@@ -20,251 +26,147 @@ impl ToolchainManager {
         let base_dir = dirs::home_dir()
             .context("Could not determine user home directory")?
             .join(".fuzix");
+        let mut hash = DefaultHasher::new();
+        (repo, release).hash(&mut hash);
+        let emulator_cache = base_dir.join("emulator-packages").join(arch)
+            .join(format!("{:016x}", hash.finish()));
 
-        Ok(Self {
-            base_dir,
-            arch,
-            repo: repo.to_string(),
-            release: release.to_string(),
-        })
+        Ok(Self { base_dir, arch, repo: repo.to_string(), release: release.to_string(), emulator_cache })
+    }
+
+    fn sdk_dir(&self) -> PathBuf {
+        self.base_dir.join("sdk-packages").join(self.arch).join(SDK_RELEASE)
     }
 
     pub fn toolchain_dir(&self) -> PathBuf {
-        self.base_dir.join("toolchain").join(&self.arch)
+        self.sdk_dir().join("toolchain")
     }
 
     pub fn runtime_dir(&self) -> PathBuf {
-        self.base_dir.join("runtime")
-    }
-
-    pub fn emulators_dir(&self) -> PathBuf {
-        self.base_dir.join("emulators").join(&self.arch)
+        self.sdk_dir().join("fuzix")
     }
 
     pub fn fcc_binary(&self) -> PathBuf {
-        self.toolchain_dir().join("bin").join("fcc")
+        self.toolchain_dir().join("bin/fcc-relocatable")
     }
 
     pub fn ucp_binary(&self) -> PathBuf {
         self.runtime_dir().join("ucp")
     }
 
-    pub fn emulator_binary(&self, name: &str) -> PathBuf {
-        self.emulators_dir().join(name)
+    pub fn ensure_sdk(&self) -> Result<()> {
+        let sdk = self.sdk_dir();
+        if !sdk.is_dir() {
+            let asset = format!("fuzix-sdk-{}.tar.gz", self.arch);
+            install_directory(&sdk, |work| {
+                let response = request_asset(SDK_REPO, SDK_RELEASE, &asset)
+                    .with_context(|| format!("Could not download the FUZIX SDK package {asset}"))?;
+                unpack_asset(response, &asset, work)?;
+                self.check_sdk(work)
+            })?;
+        }
+        self.check_sdk(&sdk)
     }
 
-    /// Check if necessary toolchain components are present; if not, download them.
-    pub fn ensure_installed(&self) -> Result<()> {
-        let marker = self.base_dir.join(format!(".complete_{}", self.arch));
-        if marker.exists() && self.fcc_binary().exists() && self.ucp_binary().exists() {
-            return Ok(());
+    fn check_sdk(&self, directory: &Path) -> Result<()> {
+        let platform = fs::read_to_string(directory.join("platform"))
+            .context("The SDK platform file is missing")?;
+        if platform.trim() != self.arch {
+            bail!("The SDK is for {}, but this binary is running on {}", platform.trim(), self.arch);
         }
+        require_files(directory, &[
+            "toolchain/bin/fcc-relocatable", "toolchain/bin/make", "toolchain/lib/8080/lib8080.a",
+            "fuzix/include/stdio.h", "fuzix/libs/crt0_8080.o", "fuzix/libs/libc8080.a",
+            "fuzix/tools/binman85", "fuzix/ucp", "fuzix/images/boot.dsk", "fuzix/images/hd-fuzix.dsk",
+        ])
+    }
 
-        fs::create_dir_all(&self.base_dir)
-            .with_context(|| format!("Failed to create {}", self.base_dir.display()))?;
-
-        println!(
-            "{} Initializing native FUZIX toolchain and emulators ({})",
-            "==>".bright_green().bold(),
-            self.arch.bold()
-        );
-
-        let assets = [
-            (
-                format!("fuzix-toolchain-{}.tar.gz", self.arch),
-                self.toolchain_dir(),
-            ),
-            (
-                format!("fuzix-runtime-{}.tar.gz", self.arch),
-                self.runtime_dir(),
-            ),
-            (
-                format!("emulatorkit-runtime-{}.tar.gz", self.arch),
-                self.emulators_dir(),
-            ),
-            (
-                format!("z80pack-runtime-{}.tar.gz", self.arch),
-                self.emulators_dir(),
-            ),
-        ];
-
-        for (asset_name, dest_dir) in assets {
-            self.download_and_extract(&asset_name, &dest_dir)?;
+    pub fn ensure_emulator(&self, name: &str) -> Result<PathBuf> {
+        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)) {
+            bail!("Invalid emulator name: {name:?}");
         }
-
-        // Set executable permissions on unix-like systems
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let make_exec = |path: &Path| {
-                if path.is_file() {
-                    if let Ok(metadata) = path.metadata() {
-                        let mut perms = metadata.permissions();
-                        perms.set_mode(perms.mode() | 0o755);
-                        let _ = fs::set_permissions(path, perms);
+        let directory = self.emulator_cache.join(name);
+        let needed = match name {
+            "cpmsim" => &["cpmsim", "srctools/cpmrecv", "srctools/cpmsend"][..],
+            "68knano" => &["68knano", "68knano.rom", "disk.img"],
+            "v68" | "tiny68k" => &[name, "boot.dat", "disk.img"],
+            _ => &[name],
+        };
+        if !directory.is_dir() {
+            let asset = format!("fuzix-emulator-{name}-{}.tar.gz", self.arch);
+            install_directory(&directory, |work| {
+                let response = match request_asset(&self.repo, &self.release, &asset) {
+                    // The older release already has a standalone cpmsim package in the same format.
+                    Err(ureq::Error::Status(404, _)) if name == "cpmsim" => {
+                        let legacy = format!("z80pack-runtime-{}.tar.gz", self.arch);
+                        request_asset(&self.repo, &self.release, &legacy)
+                            .with_context(|| format!("Could not download {asset} or {legacy}"))?
                     }
-                }
-            };
-
-            for entry in walkdir(&self.toolchain_dir().join("bin")) {
-                make_exec(&entry);
-            }
-            make_exec(&self.ucp_binary());
-            for entry in walkdir(&self.emulators_dir()) {
-                make_exec(&entry);
-            }
+                    result => result.with_context(|| format!("Could not download {asset}"))?,
+                };
+                unpack_asset(response, &asset, work)?;
+                require_files(work, needed)
+            })?;
         }
-
-        // Ensure boot.dat is present for v68
-        let boot_dat = self.emulators_dir().join("boot.dat");
-        if !boot_dat.exists() {
-            self.ensure_boot_dat(&boot_dat);
-        }
-
-        fs::write(&marker, self.release.as_bytes())
-            .context("Failed to write toolchain completion marker")?;
-
-        println!(
-            "{} Toolchain and emulators installed successfully!",
-            "✓".green().bold()
-        );
-
-        Ok(())
-    }
-
-    fn ensure_boot_dat(&self, dest: &Path) {
-        // Try direct download of boot.dat
-        let direct_url = format!(
-            "https://github.com/{}/releases/download/{}/boot.dat",
-            self.repo,
-            if self.release == "latest" { "prebuilt-latest" } else { &self.release }
-        );
-        if let Ok(resp) = ureq::get(&direct_url).call() {
-            let mut buf = Vec::new();
-            if resp.into_reader().read_to_end(&mut buf).is_ok() && buf.len() >= 4096 {
-                let _ = fs::write(dest, buf);
-                return;
-            }
-        }
-
-        // Try extracting boot.dat from linux-amd64 runtime package
-        let linux_tar_url = format!(
-            "https://github.com/{}/releases/download/{}/emulatorkit-runtime-linux-amd64.tar.gz",
-            self.repo,
-            if self.release == "latest" { "prebuilt-latest" } else { &self.release }
-        );
-        if let Ok(resp) = ureq::get(&linux_tar_url).call() {
-            let mut buf = Vec::new();
-            if resp.into_reader().read_to_end(&mut buf).is_ok() {
-                let tar = GzDecoder::new(&buf[..]);
-                let mut archive = Archive::new(tar);
-                if let Ok(entries) = archive.entries() {
-                    for mut entry in entries.flatten() {
-                        if let Ok(path) = entry.path() {
-                            if path.ends_with("boot.dat") {
-                                let _ = entry.unpack(dest);
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn download_and_extract(&self, asset_name: &str, dest_dir: &Path) -> Result<()> {
-        fs::create_dir_all(dest_dir)
-            .with_context(|| format!("Failed to create directory {}", dest_dir.display()))?;
-
-        let url = if self.release == "latest" {
-            format!(
-                "https://github.com/{}/releases/latest/download/{}",
-                self.repo, asset_name
-            )
-        } else {
-            format!(
-                "https://github.com/{}/releases/download/{}/{}",
-                self.repo, self.release, asset_name
-            )
-        };
-
-        println!("    {} Downloading {}", "•".cyan(), asset_name.bold());
-
-        let response = match ureq::get(&url).call() {
-            Ok(resp) => resp,
-            Err(e) => {
-                bail!(
-                    "Failed to download {} from {}: {}\nCheck your internet connection or release settings.",
-                    asset_name, url, e
-                );
-            }
-        };
-
-        let total_size = response
-            .header("Content-Length")
-            .and_then(|l| l.parse::<u64>().ok());
-
-        let pb = match total_size {
-            Some(size) => {
-                let pb = ProgressBar::new(size);
-                pb.set_style(
-                    ProgressStyle::default_bar()
-                        .template("      [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta})")
-                        .unwrap()
-                        .progress_chars("#>-"),
-                );
-                pb
-            }
-            None => {
-                let pb = ProgressBar::new_spinner();
-                pb.set_style(ProgressStyle::default_spinner().template("      {spinner:.green} {bytes}").unwrap());
-                pb
-            }
-        };
-
-        let mut reader = pb.wrap_read(response.into_reader());
-        let mut buffer = Vec::new();
-        reader.read_to_end(&mut buffer)?;
-        pb.finish_and_clear();
-
-        // Extract tar.gz in-memory
-        let tar = GzDecoder::new(&buffer[..]);
-        let mut archive = Archive::new(tar);
-        archive
-            .unpack(dest_dir)
-            .with_context(|| format!("Failed to unpack {} into {}", asset_name, dest_dir.display()))?;
-
-        Ok(())
+        require_files(&directory, needed)?;
+        Ok(directory)
     }
 }
 
-fn walkdir(dir: &Path) -> Vec<PathBuf> {
-    let mut results = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                results.extend(walkdir(&path));
-            } else {
-                results.push(path);
-            }
-        }
-    }
-    results
+fn request_asset(repo: &str, release: &str, asset: &str) -> std::result::Result<ureq::Response, ureq::Error> {
+    let url = if release == "latest" {
+        format!("https://github.com/{repo}/releases/latest/download/{asset}")
+    } else {
+        format!("https://github.com/{repo}/releases/download/{release}/{asset}")
+    };
+    eprintln!("Downloading {asset}");
+    ureq::get(&url).call()
 }
 
-pub fn detect_host_arch() -> Result<String> {
+fn unpack_asset(response: ureq::Response, asset: &str, destination: &Path) -> Result<()> {
+    let bar = response.header("Content-Length").and_then(|length| length.parse().ok())
+        .map_or_else(ProgressBar::new_spinner, ProgressBar::new);
+    bar.set_style(ProgressStyle::with_template("  {spinner:.green} {bytes} {binary_bytes_per_sec}")?);
+    let reader = GzDecoder::new(bar.wrap_read(response.into_reader()));
+    let result = Archive::new(reader).unpack(destination);
+    bar.finish_and_clear();
+    result.with_context(|| format!("Could not extract package {asset}"))
+}
+
+fn install_directory(destination: &Path, install: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let parent = destination.parent().context("Missing cache directory")?;
+    fs::create_dir_all(parent)?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let work = parent.join(format!(".install-{}-{stamp}", process::id()));
+    fs::create_dir(&work)?;
+    let result = install(&work).and_then(|()| match fs::rename(&work, destination) {
+        Ok(()) => Ok(()),
+        Err(_) if destination.is_dir() => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("Could not install {}", destination.display())),
+    });
+    if work.is_dir() {
+        let _ = fs::remove_dir_all(work);
+    }
+    result
+}
+
+fn require_files(directory: &Path, files: &[&str]) -> Result<()> {
+    for file in files {
+        let path = directory.join(file);
+        if !path.is_file() {
+            bail!("Required package file is missing: {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn detect_host_arch() -> Result<&'static str> {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
-
-    let target = match (os, arch) {
+    Ok(match (os, arch) {
         ("macos", "aarch64") => "darwin-arm64",
-        ("macos", "x86_64") => "darwin-x86_64",
         ("linux", "x86_64") => "linux-amd64",
         ("linux", "aarch64") => "linux-arm64",
-        ("windows", "x86_64") => "windows-amd64",
-        _ => bail!("Unsupported host OS and architecture: {}-{}", os, arch),
-    };
-
-    Ok(target.to_string())
+        _ => bail!("Unsupported host OS and architecture: {os}-{arch}"),
+    })
 }

@@ -1,15 +1,14 @@
 use crate::config::FuzixConfig;
 use crate::disk::DiskManager;
 use crate::toolchain::ToolchainManager;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-use std::fs;
+use std::{env, fs};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub struct EmulatorRunner<'a> {
@@ -23,40 +22,28 @@ impl<'a> EmulatorRunner<'a> {
         Self { config, toolchain, disk }
     }
 
-    pub fn prepare_emulator_working_dir(&self, emulator: &str) -> Result<PathBuf> {
-        let work_dir = PathBuf::from(".fuzix").join("emulator_work");
+    fn prepare_emulator_working_dir(&self, emulator: &str, package: &Path) -> Result<PathBuf> {
+        let work_dir = PathBuf::from(".fuzix").join("emulator_work").join(emulator);
         fs::create_dir_all(&work_dir)?;
 
-        self.disk.ensure_images()?;
-        let root = if self.disk.root_image_path().exists() {
-            fs::canonicalize(self.disk.root_image_path())?
-        } else {
-            self.disk.root_image_path()
-        };
-        let boot = if self.disk.boot_image_path().exists() {
-            fs::canonicalize(self.disk.boot_image_path()).unwrap_or_else(|_| self.disk.boot_image_path())
-        } else {
-            self.disk.boot_image_path()
-        };
+        self.disk.ensure_images(emulator, Some(package))?;
+        let root = fs::canonicalize(self.disk.root_image_path(emulator))?;
 
         if emulator == "68knano" {
-            let emu_dir = self.toolchain.emulators_dir();
-            let rom_path = emu_dir.join("68knano.rom");
-            if rom_path.exists() {
-                let _ = fs::copy(&rom_path, work_dir.join("68knano.rom"));
-            }
+            let rom_path = package.join("68knano.rom");
+            fs::copy(&rom_path, work_dir.join("68knano.rom"))
+                .with_context(|| format!("Could not load ROM: {}", rom_path.display()))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::symlink;
                 let ide_path = work_dir.join("68knano.ide");
                 let _ = fs::remove_file(&ide_path);
-                let _ = symlink(&root, &ide_path);
+                symlink(&root, &ide_path)?;
             }
         } else if emulator == "v68" || emulator == "tiny68k" {
-            let emu_dir = self.toolchain.emulators_dir();
-            let boot_dat = emu_dir.join("boot.dat");
+            let boot_dat = package.join("boot.dat");
             if boot_dat.exists() {
-                let _ = fs::copy(&boot_dat, work_dir.join("boot.dat"));
+                fs::copy(&boot_dat, work_dir.join("boot.dat"))?;
             }
             #[cfg(unix)]
             {
@@ -65,8 +52,8 @@ impl<'a> EmulatorRunner<'a> {
                 let drive_ide = work_dir.join("drive.ide");
                 let _ = fs::remove_file(&disk_img);
                 let _ = fs::remove_file(&drive_ide);
-                let _ = symlink(&root, &disk_img);
-                let _ = symlink(&root, &drive_ide);
+                symlink(&root, &disk_img)?;
+                symlink(&root, &drive_ide)?;
             }
         } else if emulator == "cpmsim" {
             let disks_dir = work_dir.join("disks");
@@ -74,6 +61,7 @@ impl<'a> EmulatorRunner<'a> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::symlink;
+                let boot = fs::canonicalize(self.disk.boot_image_path())?;
                 let _ = fs::remove_file(disks_dir.join("drivea.dsk"));
                 let _ = fs::remove_file(disks_dir.join("drivei.dsk"));
                 symlink(&boot, disks_dir.join("drivea.dsk"))?;
@@ -84,10 +72,15 @@ impl<'a> EmulatorRunner<'a> {
         Ok(work_dir)
     }
 
-    fn build_command(&self, emulator: &str, work_dir: &Path) -> CommandBuilder {
-        let emu_bin = self.toolchain.emulator_binary(emulator);
-        let mut cmd = CommandBuilder::new(&emu_bin);
+    fn build_command(&self, emulator: &str, package: &Path, work_dir: &Path) -> Result<CommandBuilder> {
+        let mut cmd = CommandBuilder::new(package.join(emulator));
         cmd.cwd(work_dir);
+
+        if emulator == "cpmsim" {
+            let tools = package.join("srctools");
+            let path = env::var_os("PATH").unwrap_or_default();
+            cmd.env("PATH", env::join_paths(std::iter::once(tools).chain(env::split_paths(&path)))?);
+        }
 
         if emulator == "68knano" {
             cmd.arg("-f");
@@ -108,19 +101,14 @@ impl<'a> EmulatorRunner<'a> {
             }
         }
 
-        cmd
+        Ok(cmd)
     }
 
     /// Run an interactive shell in the emulator.
     pub fn shell(&self, emulator_override: Option<&str>) -> Result<()> {
         let emu_name = emulator_override.unwrap_or(&self.config.target.emulator);
-        let emu_bin = self.toolchain.emulator_binary(emu_name);
-
-        if !emu_bin.exists() {
-            bail!("Emulator binary not found: {}", emu_bin.display());
-        }
-
-        let work_dir = self.prepare_emulator_working_dir(emu_name)?;
+        let package = self.toolchain.ensure_emulator(emu_name)?;
+        let work_dir = self.prepare_emulator_working_dir(emu_name, &package)?;
 
         println!(
             "{} Starting interactive session on {} (Press Ctrl-] or type 'shutdown' to exit)",
@@ -137,11 +125,7 @@ impl<'a> EmulatorRunner<'a> {
             pixel_height: 0,
         })?;
 
-        let cmd = self.build_command(emu_name, &work_dir);
-
-        let mut child = pair.slave.spawn_command(cmd)?;
-        drop(pair.slave);
-
+        let cmd = self.build_command(emu_name, &package, &work_dir)?;
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
 
@@ -152,181 +136,173 @@ impl<'a> EmulatorRunner<'a> {
                 let _ = disable_raw_mode();
             }
         }
-        let _guard = RawModeGuard;
+        let guard = RawModeGuard;
+        let mut child = pair.slave.spawn_command(cmd)?;
+        drop(pair.slave);
 
-        let running = Arc::new(AtomicBool::new(true));
-        let running_clone = running.clone();
-
-        // Background thread to stream emulator output to stdout
-        let stdout_thread = std::thread::spawn(move || {
-            let mut stdout = std::io::stdout();
-            let mut buf = [0u8; 1024];
-            while running_clone.load(Ordering::Relaxed) {
-                if let Ok(n) = reader.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    let _ = stdout.write_all(&buf[..n]);
-                    let _ = stdout.flush();
-                } else {
+        let mut killer = child.clone_killer();
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 128];
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 || buf[..n].contains(&0x1D) || writer.write_all(&buf[..n]).is_err() {
                     break;
                 }
             }
+            let _ = killer.kill();
         });
 
-        // Main thread streams stdin to emulator
-        let mut stdin = std::io::stdin();
-        let mut buf = [0u8; 128];
-        while running.load(Ordering::Relaxed) {
-            if let Ok(n) = stdin.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                // Check for Ctrl-] (ASCII 29 / 0x1D)
-                if buf[..n].contains(&0x1D) {
-                    println!("\r\n[Force terminating emulator...]");
-                    let _ = child.kill();
-                    break;
-                }
-                if writer.write_all(&buf[..n]).is_err() {
-                    break;
-                }
-            } else {
+        let mut stdout = std::io::stdout();
+        let mut tail = String::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || stdout.write_all(&buf[..n]).and_then(|_| stdout.flush()).is_err() {
                 break;
             }
+            tail.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if halted(&tail) {
+                break;
+            }
+            let keep_from = tail.char_indices().rev().nth(32).map_or(0, |(index, _)| index);
+            tail.drain(..keep_from);
         }
 
-        running.store(false, Ordering::Relaxed);
+        let _ = child.kill();
         let _ = child.wait();
-        let _ = stdout_thread.join();
-
+        drop(guard);
         println!("\r\n{} Emulator session closed.", "✓".green());
         Ok(())
     }
 
-    /// Run a command in the emulator non-interactively and capture output.
+    /// Run a command in the emulator non-interactively and capture output and status.
     pub fn run_command(
         &self,
         command_line: &str,
         verbose: bool,
-        timeout_secs: Option<u64>,
         emulator_override: Option<&str>,
-    ) -> Result<String> {
-        let emu_name = emulator_override.unwrap_or(&self.config.target.emulator);
-        let emu_bin = self.toolchain.emulator_binary(emu_name);
-
-        if !emu_bin.exists() {
-            bail!("Emulator binary not found: {}", emu_bin.display());
+    ) -> Result<(String, u8)> {
+        let emulator = emulator_override.unwrap_or(&self.config.target.emulator);
+        if command_line.chars().any(char::is_control) {
+            bail!("Guest commands must fit on a single terminal line");
         }
 
-        let work_dir = self.prepare_emulator_working_dir(emu_name)?;
-        let timeout = Duration::from_secs(timeout_secs.unwrap_or(self.config.target.timeout));
-
-        let pty_system = native_pty_system();
-        let pair = pty_system.openpty(PtySize {
+        let package = self.toolchain.ensure_emulator(emulator)?;
+        let work_dir = self.prepare_emulator_working_dir(emulator, &package)?;
+        let pair = native_pty_system().openpty(PtySize {
             rows: 24,
             cols: 80,
             pixel_width: 0,
             pixel_height: 0,
         })?;
-
-        let cmd = self.build_command(emu_name, &work_dir);
-
-        let mut child = pair.slave.spawn_command(cmd)?;
-        drop(pair.slave);
-
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
+        let mut child = pair.slave.spawn_command(self.build_command(emulator, &package, &work_dir)?)?;
+        drop(pair.slave);
 
-        let mut captured_output = String::new();
-        let start_time = Instant::now();
+        let (sender, receiver) = mpsc::sync_channel(16);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 || sender.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
 
-        let mut logged_in = false;
-        let mut command_sent = false;
-        let mut command_finished = false;
+        let result = (|| {
+            const STATUS_MARKER: &str = "__FUZIX_EXIT__";
+            let script = format!("( {command_line} ); fuzix_status=$?; echo; echo {STATUS_MARKER}$fuzix_status");
+            let start = Instant::now();
+            let timeout = Duration::from_secs(self.config.target.timeout);
+            let mut pending = String::new();
+            let mut output = String::new();
+            let mut command_sent = false;
+            let mut status = None;
 
-        let mut read_buf = [0u8; 1024];
-
-        while start_time.elapsed() < timeout {
-            if let Ok(n) = reader.read(&mut read_buf) {
-                if n > 0 {
-                    let chunk = String::from_utf8_lossy(&read_buf[..n]);
-                    captured_output.push_str(&chunk);
-
-                    if verbose {
-                        print!("{}", chunk);
-                        let _ = std::io::stdout().flush();
+            loop {
+                let elapsed = start.elapsed();
+                let event = if elapsed < timeout {
+                    receiver.recv_timeout(timeout - elapsed)
+                } else {
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                };
+                let bytes = match event {
+                    Ok(bytes) => bytes,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let stage = if status.is_some() { "shutdown" } else if command_sent { "command completion" } else { "login prompt" };
+                        bail!("Timeout waiting for emulator {stage}");
                     }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let status = status.context("Emulator exited before the guest command returned")?;
+                        return Ok((output, status));
+                    }
+                };
+                let chunk = String::from_utf8_lossy(&bytes);
+                if verbose {
+                    print!("{chunk}");
+                    std::io::stdout().flush()?;
+                }
+                pending.push_str(&chunk.replace('\r', ""));
 
-                    // Handle boot prompting for v68 or cpmsim
-                    if !logged_in {
-                        if chunk.contains("bootdev:") {
-                            let _ = writer.write_all(b"0\r");
-                        } else if chunk.contains("boot:") || chunk.contains("Boot>") {
-                            let _ = writer.write_all(b"b\r");
-                        } else if chunk.contains("login:") {
-                            let _ = writer.write_all(b"root\r");
-                        } else if chunk.contains("# ") || chunk.contains("$ ") {
-                            logged_in = true;
+                if !command_sent {
+                    let prompt = pending.trim_end();
+                    let response: &[u8] = if prompt.ends_with("bootdev:") {
+                        match emulator {
+                            "68knano" => b"1\r",
+                            "v68" => b"2\r",
+                            _ => b"0\r",
                         }
-                    }
-
-                    // If logged in and ready, send target command
-                    if logged_in && !command_sent {
-                        let _ = writer.write_all(format!("{}\r", command_line).as_bytes());
+                    } else if prompt.ends_with("Continue?") {
+                        b"no\r"
+                    } else if prompt.ends_with("login:") {
+                        b"root\r"
+                    } else if prompt.ends_with("boot:") || prompt.ends_with("Boot>") || (emulator == "v68" && prompt.ends_with('>')) {
+                        b"b\r"
+                    } else if pending.ends_with("# ") || pending.ends_with("$ ") {
+                        writer.write_all(script.as_bytes())?;
                         command_sent = true;
+                        b"\r"
+                    } else {
                         continue;
+                    };
+                    writer.write_all(response)?;
+                    pending.clear();
+                } else if let Some(code) = status {
+                    if halted(&pending) {
+                        return Ok((output, code));
                     }
-
-                    // If command was sent and we see the prompt again, command has completed!
-                    if command_sent && !command_finished {
-                        // Check if prompt appears after the command echo
-                        if captured_output.contains("# shutdown") || captured_output.ends_with("# ") || captured_output.ends_with("$ ") {
-                            let _ = writer.write_all(b"shutdown\r");
-                            command_finished = true;
+                } else {
+                    while let Some(end) = pending.find('\n') {
+                        let line = &pending[..end];
+                        if let Some(code) = line.strip_prefix(STATUS_MARKER).and_then(|code| code.trim().parse::<u8>().ok()) {
+                            status = Some(code);
+                            if output.ends_with('\n') {
+                                output.pop(); // Remove the separator emitted before the status.
+                            }
+                            writer.write_all(b"shutdown\r")?;
+                            pending.drain(..=end);
+                            break;
                         }
-                    }
-
-                    if command_finished && (chunk.contains("Halted") || chunk.contains("System halted") || chunk.contains("halt:")) {
-                        break;
+                        if line != script {
+                            output.push_str(line);
+                            output.push('\n');
+                        }
+                        pending.drain(..=end);
                     }
                 }
-            } else {
-                break;
             }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        })();
 
         let _ = child.kill();
         let _ = child.wait();
-
-        if !command_sent {
-            bail!("Timeout waiting for emulator login prompt");
-        }
-
-        // Clean output to extract only the program result
-        let clean_output = extract_program_output(&captured_output, command_line);
-        Ok(clean_output)
+        result
     }
 }
 
-fn extract_program_output(full_log: &str, command: &str) -> String {
-    let mut lines = full_log.lines();
-    let mut collecting = false;
-    let mut result_lines = Vec::new();
-
-    while let Some(line) = lines.next() {
-        if !collecting {
-            if line.contains(command) {
-                collecting = true;
-            }
-        } else {
-            if line.contains("shutdown") || line.starts_with("# ") || line.starts_with("$ ") || line.contains("System halted") || line.contains("Halted") {
-                break;
-            }
-            result_lines.push(line);
-        }
-    }
-
-    result_lines.join("\n")
+fn halted(output: &str) -> bool {
+    output.lines().any(|line| {
+        let line = line.trim();
+        let line = line.strip_prefix("# ").or_else(|| line.strip_prefix("$ ")).unwrap_or(line);
+        matches!(line, "Halted." | "System halted" | "System halted.")
+    })
 }

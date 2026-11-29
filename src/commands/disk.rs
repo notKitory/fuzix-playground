@@ -11,7 +11,6 @@ pub fn execute_cp(
     config: &FuzixConfig,
     toolchain: &ToolchainManager,
 ) -> Result<()> {
-    toolchain.ensure_installed()?;
     let disk = DiskManager::new(config, toolchain);
     disk.copy_file(src, &dest, mode.as_deref())
 }
@@ -21,7 +20,6 @@ pub fn execute_ls(
     config: &FuzixConfig,
     toolchain: &ToolchainManager,
 ) -> Result<()> {
-    toolchain.ensure_installed()?;
     let disk = DiskManager::new(config, toolchain);
     let target_path = path.unwrap_or_else(|| "/bin".to_string());
     disk.list_dir(&target_path)

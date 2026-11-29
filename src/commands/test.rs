@@ -14,14 +14,23 @@ pub fn execute(
     emulator_override: Option<String>,
     config: &FuzixConfig,
     toolchain: &ToolchainManager,
-) -> Result<()> {
+) -> Result<u8> {
+    if emulator_override.as_deref().unwrap_or(&config.target.emulator) != "cpmsim" {
+        anyhow::bail!("fuzix test requires the cpmsim disk image and an 8080 target");
+    }
+    let mut effective_config = config.clone();
+    effective_config.target.emulator = "cpmsim".to_string();
+    let config = &effective_config;
     let src_path = source.unwrap_or_else(|| PathBuf::from(&config.project.source));
-    let binary = build::execute(Some(src_path.clone()), None, None, config, toolchain)?;
+    let binary = build::execute(Some(src_path), None, None, config, toolchain)?;
 
     let binary_name = binary
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("app");
+    if !binary_name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) {
+        anyhow::bail!("The guest shell requires a program name containing only letters, digits, dots, underscores, or hyphens");
+    }
 
     let fuzix_dest = format!("/bin/{}", binary_name);
     disk::execute_cp(binary, fuzix_dest.clone(), Some("755".to_string()), config, toolchain)?;
@@ -32,7 +41,7 @@ pub fn execute(
         fuzix_dest.bold()
     );
 
-    run::execute(
+    let status = run::execute(
         fuzix_dest,
         args,
         verbose,
@@ -41,6 +50,10 @@ pub fn execute(
         toolchain,
     )?;
 
-    println!("{} Test completed successfully", "✓".green().bold());
-    Ok(())
+    if status == 0 {
+        println!("{} Test completed successfully", "✓".green().bold());
+    } else {
+        eprintln!("Test program exited with status {status}");
+    }
+    Ok(status)
 }

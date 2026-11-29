@@ -9,6 +9,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use config::FuzixConfig;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use toolchain::ToolchainManager;
 
 #[derive(Parser)]
@@ -62,7 +63,7 @@ enum Commands {
         /// Command to execute inside FUZIX
         command: String,
         /// Command arguments
-        #[arg(trailing_var_arg = true)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
         /// Show full emulator startup log
         #[arg(short, long)]
@@ -78,7 +79,7 @@ enum Commands {
         #[arg(value_name = "SOURCE.c")]
         source: Option<PathBuf>,
         /// Program arguments
-        #[arg(trailing_var_arg = true)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
         /// Show full emulator output
         #[arg(short, long)]
@@ -118,10 +119,10 @@ enum DiskSubcommands {
     },
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
-    let (_, config) = FuzixConfig::load_or_default(None);
-    let toolchain = ToolchainManager::new(&config.toolchain.repo, &config.toolchain.release)?;
+    let (_, config) = FuzixConfig::load_or_default(None)?;
+    let toolchain = ToolchainManager::new(&config.emulators.repo, &config.emulators.release)?;
 
     match cli.command {
         Commands::Init { name, cpu, emulator } => {
@@ -139,10 +140,12 @@ fn main() -> Result<()> {
             }
         },
         Commands::Run { command, args, verbose, emulator } => {
-            commands::run::execute(command, args, verbose, emulator, &config, &toolchain)?;
+            let status = commands::run::execute(command, args, verbose, emulator, &config, &toolchain)?;
+            return Ok(ExitCode::from(status));
         }
         Commands::Test { source, args, verbose, emulator } => {
-            commands::test::execute(source, args, verbose, emulator, &config, &toolchain)?;
+            let status = commands::test::execute(source, args, verbose, emulator, &config, &toolchain)?;
+            return Ok(ExitCode::from(status));
         }
         Commands::Shell { emulator } => {
             commands::shell::execute(emulator, &config, &toolchain)?;
@@ -152,5 +155,5 @@ fn main() -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

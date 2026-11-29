@@ -4,19 +4,23 @@
 
 `fuzix` is a modern, native CLI developer tool and SDK for developing, compiling, and testing applications for **FUZIX OS**.
 
-🚀 **100% Native & No Docker:** Runs natively on your host machine (macOS Apple Silicon / Intel, Linux, Windows) without Docker overhead.  
-🎮 **Full EmulatorKit Power:** Supports dozens of boards and CPU targets (Motorola 68000, Z80, Z180, 6809, 6502, 8080/8085, and more).  
-⚡ **Blazing Fast:** Native compilation toolchains and pure PTY-based emulator automation.
+The CLI is available for macOS Apple Silicon and Linux x86-64/ARM64. The SDK includes FCC, GNU Make, FUZIX headers and libraries, `ucp`, and the default 8080 disk images.
 
 ---
 
 ## 📦 Installation
 
-### From Source (Cargo)
+Download `fuzix-cli-<platform>.tar.gz` and unpack the `fuzix` binary into a directory on `PATH`. The installed CLI needs no Docker, Rust, or host C compiler. [GitHub Releases](https://github.com/notKitory/fuzix-sh/releases/tag/prebuilt-latest)
+
+On the first `build`, `disk`, or `test`, the `fuzix` binary downloads `fuzix-sdk-<platform>.tar.gz` from the `prebuilt-latest` release and extracts it into `~/.fuzix/sdk-packages`. `run` and `shell` also fetch the SDK if they need the default `cpmsim` disk images. The selected emulator is downloaded separately on first launch. Commands can run offline once the required packages are cached.
+
+### From source
+
 ```bash
-cargo build --release
-# Binary will be built at target/release/fuzix
+cargo install --path .
 ```
+
+Building the CLI from source does not require the SDK archive.
 
 ---
 
@@ -24,7 +28,7 @@ cargo build --release
 
 ### 1. Initialize a new project
 ```bash
-fuzix init --name my-app --cpu 68000 --emulator v68
+fuzix init --name my-app
 ```
 This generates `fuzix.toml` and a template `hello.c`.
 
@@ -42,7 +46,7 @@ fuzix test hello.c arg1 arg2
 ```bash
 fuzix shell
 ```
-*Press `Ctrl-]` or type `shutdown` to exit the emulator.*
+For the default image, enter `0` at `bootdev:` and log in as `root`. Press `Ctrl-]` or type `shutdown` to exit the emulator.
 
 ---
 
@@ -72,33 +76,34 @@ version = "0.1.0"
 source = "hello.c"
 
 [target]
-cpu = "68000"          # 68000, z80, 8080, 6809, 6502
-emulator = "v68"        # v68, tiny68k, rc2014, cpmsim, swt6809, rcbus-6502
+cpu = "8080"
+emulator = "cpmsim"
 timeout = 45
 
 [disk]
 boot_image = ".fuzix/images/boot.dsk"
-root_image = ".fuzix/images/hd-fuzix.dsk"
+# root_image = ".fuzix/images/cpmsim-root.dsk"  # optional override
 
-[toolchain]
+[emulators]
 repo = "notKitory/fuzix-sh"
 release = "latest"
 ```
 
+`[emulators]` selects the emulator package source. Existing projects can keep the old `[toolchain]` section name.
+
 ---
 
-## 🕹 Supported Emulators (EmulatorKit & Virtual68)
+## Emulator and target support
 
-Run `fuzix emulators` to view all available systems:
+| Target | Available workflow |
+| --- | --- |
+| `8080` / `cpmsim` | Default SDK target. Build C programs, list and copy files on the image, run programs, or open an interactive shell. |
+| `68000` / `68knano` | Run commands already present in the guest or open an interactive shell when the emulator is included. At `bootdev:` in an interactive session, enter `1`. The IDE image requires different disk tools, and the bundle has no 68000 C runtime. |
+| `v68` | Experimental. The bundled image boots interactively with `b` at `>` and `2` at `bootdev:`. Automated execution remains incomplete. |
+| `tiny68k` | Experimental. The boot and development workflow is unverified. |
+| Other EmulatorKit targets | Listed for reference. The prebuilt release does not include their emulators or images. |
 
-*   **`v68`** — Motorola 68000 with software MMU and IDE disk support *(Recommended for 68k)*.
-*   **`tiny68k`** / **`mini68k`** — 68000 Single Board Computers.
-*   **`rc2014`** / **`rcbus-z80`** — Z80 modular bus retrocomputers.
-*   **`rcbus-z180`** — Z180 high-speed enhanced system.
-*   **`cpmsim`** — 8080 / Z80 CP/M & FUZIX simulator (z80pack).
-*   **`swt6809`** — Motorola 6809 system.
-*   **`rcbus-6502`** — MOS 6502 system.
-*   **`altair8080`** — MITS Altair 8800 S-100 system.
+`fuzix run` and `fuzix test` return the guest command's exit status. Put CLI options before the guest command or source path.
 
 ---
 

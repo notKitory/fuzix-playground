@@ -1,14 +1,24 @@
 class Fuzix < Formula
   desc "Modern native CLI developer tool and SDK for FUZIX OS"
   homepage "https://github.com/notKitory/fuzix-sh"
-  url "https://github.com/notKitory/fuzix-sh/archive/refs/heads/main.tar.gz"
   version "0.2.0"
-  head "https://github.com/notKitory/fuzix-sh.git", branch: "main"
+  revision 1
 
-  depends_on "rust" => :build
+  on_macos do
+    depends_on arch: :arm64
+    url "https://github.com/notKitory/fuzix-sh/releases/download/prebuilt-latest/fuzix-cli-darwin-arm64.tar.gz"
+  end
+
+  on_linux do
+    if Hardware::CPU.arm?
+      url "https://github.com/notKitory/fuzix-sh/releases/download/prebuilt-latest/fuzix-cli-linux-arm64.tar.gz"
+    else
+      url "https://github.com/notKitory/fuzix-sh/releases/download/prebuilt-latest/fuzix-cli-linux-amd64.tar.gz"
+    end
+  end
 
   def install
-    system "cargo", "install", *std_cargo_args
+    bin.install "fuzix"
   end
 
   test do

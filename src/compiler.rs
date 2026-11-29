@@ -2,6 +2,7 @@ use crate::config::FuzixConfig;
 use crate::toolchain::ToolchainManager;
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -38,6 +39,11 @@ impl<'a> Compiler<'a> {
         let fcc = self.toolchain.fcc_binary();
         let runtime = self.toolchain.runtime_dir();
         let cpu = &self.config.target.cpu;
+        let libs = runtime.join("libs");
+        let crt0 = libs.join(format!("crt0_{cpu}.o"));
+        if !crt0.is_file() || !libs.join(format!("libc{cpu}.a")).is_file() {
+            bail!("The installed SDK has no C runtime for CPU {cpu}; the default packages support 8080");
+        }
 
         println!(
             "{} Compiling {} for CPU {}",
@@ -48,10 +54,13 @@ impl<'a> Compiler<'a> {
 
         let obj_file = build_dir.join(format!("{}.o", file_stem));
         let b1_file = build_dir.join(format!("{}.b1", file_stem));
+        let toolchain = self.toolchain.toolchain_dir();
 
         // Step 1: Compile .c to .o
         let mut cmd = Command::new(&fcc);
         cmd.env("FUZIX_ROOT", &runtime)
+            .env("FUZIX_FCC_BIN", toolchain.join("bin"))
+            .env("FUZIX_FCC_LIB", toolchain.join("lib"))
             .arg(format!("-m{}", cpu))
             .arg("-Os")
             .arg("-D__STDC__")
@@ -71,23 +80,19 @@ impl<'a> Compiler<'a> {
         }
 
         // Step 2: Link binary
-        let crt0 = runtime.join("libs").join(format!("crt0_{}.o", cpu));
         let mut link_cmd = Command::new(&fcc);
         link_cmd
             .env("FUZIX_ROOT", &runtime)
+            .env("FUZIX_FCC_BIN", toolchain.join("bin"))
+            .env("FUZIX_FCC_LIB", toolchain.join("lib"))
             .arg("-s")
-            .arg(format!("-m{}", cpu));
-
-        if crt0.exists() {
-            link_cmd.arg(&crt0);
-        }
-
-        link_cmd
+            .arg(format!("-m{}", cpu))
+            .arg(&crt0)
             .arg(&obj_file)
             .arg("-o")
             .arg(&b1_file)
             .arg("-M")
-            .arg(format!("-L{}", runtime.join("libs").display()))
+            .arg(format!("-L{}", libs.display()))
             .arg(format!("-lc{}", cpu))
             .arg(format!("-lc{}", cpu));
 
@@ -96,13 +101,14 @@ impl<'a> Compiler<'a> {
             bail!("Linking failed.");
         }
 
-        // Step 3: Run binman if available for 8-bit targets
-        let binman = runtime.join("tools").join("binman85");
-        fs::copy(&b1_file, &final_out)?;
-
-        if (cpu == "8080" || cpu == "8085" || cpu == "z80") && binman.exists() {
-            let _ = Command::new(&binman).arg(&final_out).status();
+        if matches!(cpu.as_str(), "8080" | "8085" | "z80") {
+            let binman = runtime.join("tools").join("binman85");
+            let status = Command::new(&binman).arg(&b1_file).status().context("Failed to run binman85")?;
+            if !status.success() {
+                bail!("binman85 failed with exit status {status}");
+            }
         }
+        fs::copy(&b1_file, &final_out)?;
 
         println!(
             "{} Built target successfully: {}",
@@ -116,14 +122,21 @@ impl<'a> Compiler<'a> {
     /// Invoke `make` with FUZIX environment set.
     pub fn make(&self, targets: &[String]) -> Result<()> {
         let fcc = self.toolchain.fcc_binary();
-        let runtime = self.toolchain.runtime_dir();
-        let fuzix_root = runtime.join("fuzix");
+        let fuzix_root = self.toolchain.runtime_dir();
+        let toolchain = self.toolchain.toolchain_dir();
         let cpu = &self.config.target.cpu;
+        let bin = toolchain.join("bin");
+        let inherited_path = env::var_os("PATH").unwrap_or_default();
+        let path = env::join_paths(std::iter::once(bin.clone()).chain(env::split_paths(&inherited_path)))?;
 
-        let mut cmd = Command::new("make");
+        let mut cmd = Command::new(bin.join("make"));
         cmd.env("FUZIX_ROOT", &fuzix_root)
+            .env("PATH", path)
+            .env("FUZIX_FCC_BIN", bin)
+            .env("FUZIX_FCC_LIB", toolchain.join("lib"))
             .env("FUZIX_CPU", cpu)
             .env("FUZIX_CC", &fcc)
+            .env("FUZIX_BINMAN85", fuzix_root.join("tools/binman85"))
             .env(
                 "FUZIX_CFLAGS",
                 format!(

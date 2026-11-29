@@ -1,4 +1,4 @@
-name: Build prebuilt runtime
+name: Build CLI, SDK and emulator packages
 
 on:
   workflow_dispatch:
@@ -6,274 +6,250 @@ on:
     - cron: "17 3 * * 1"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
-    name: ${{ matrix.arch }}
+  sdk:
+    name: CLI and SDK (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: linux-amd64
-            os: linux
-            runner: ubuntu-24.04
-          - arch: linux-arm64
-            os: linux
-            runner: ubuntu-24.04-arm
-          - arch: darwin-arm64
-            os: macos
-            runner: macos-latest
+          - { arch: linux-amd64, runner: ubuntu-24.04 }
+          - { arch: linux-arm64, runner: ubuntu-24.04-arm }
+          - { arch: darwin-arm64, runner: macos-latest }
 
     env:
       FUZIX_REF: v0.4
       FUZIX_REPO: https://github.com/EtchedPixels/FUZIX.git
       FUZIX_BINTOOLS_REPO: https://github.com/EtchedPixels/Fuzix-Bintools.git
       FUZIX_FCC_REPO: https://github.com/EtchedPixels/Fuzix-Compiler-Kit.git
-      Z80PACK_REPO: https://github.com/udo-munk/z80pack.git
       FUZIX_IMAGE_BASE: https://fuzix.org/downloads/0.4/z80pack
 
     steps:
-      - name: Install build dependencies (Linux)
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install SDK build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            automake \
-            byacc \
-            bison \
-            build-essential \
-            ca-certificates \
-            curl \
-            flex \
-            git \
-            gputils \
-            gcc-m68k-linux-gnu \
-            binutils-m68k-linux-gnu \
-            libboost-dev \
-            libboost-program-options-dev \
-            libbsd-dev \
-            libjpeg-dev \
-            make \
-            perl \
-            pkg-config \
-            tcl \
-            texinfo \
-            zlib1g-dev
+            automake byacc bison build-essential ca-certificates curl flex git \
+            gputils libbsd-dev libmd-dev make perl pkg-config texinfo
           sudo update-alternatives --set yacc /usr/bin/byacc || true
 
-      - name: Install build dependencies (macOS)
+      - name: Install SDK build dependencies (macOS)
         if: runner.os == 'macOS'
-        run: |
-          brew install byacc bison flex gputils make pkg-config || true
+        run: brew install byacc bison flex gputils make pkg-config binutils
 
-      - name: Configure environment PATH
+      - name: Configure SDK build paths
         run: |
           sudo mkdir -p /opt/fcc/bin
           sudo chown -R "$USER" /opt/fcc
-          echo "/opt/fcc/bin" >> $GITHUB_PATH
           if [ "${{ runner.os }}" = "macOS" ]; then
-            echo "/opt/homebrew/opt/make/libexec/gnubin" >> $GITHUB_PATH
-            echo "/opt/homebrew/opt/bison/bin" >> $GITHUB_PATH
-            echo "/opt/homebrew/opt/flex/bin" >> $GITHUB_PATH
-            echo "/usr/local/opt/make/libexec/gnubin" >> $GITHUB_PATH
-            echo "/usr/local/opt/bison/bin" >> $GITHUB_PATH
-            echo "/usr/local/opt/flex/bin" >> $GITHUB_PATH
-            printf '#!/bin/sh\nif [ "$#" -le 2 ]; then\n  case "$1" in\n    cq|cr|r|q) exit 0 ;;\n  esac\nfi\nexec /usr/bin/ar "$@"\n' > /opt/fcc/bin/ar
-            chmod +x /opt/fcc/bin/ar
+            for path in make/libexec/gnubin bison/bin flex/bin; do
+              echo "$(brew --prefix)/opt/$path" >> "$GITHUB_PATH"
+            done
+            ln -sf "$(brew --prefix binutils)/bin/gar" /opt/fcc/bin/ar
           fi
+          echo /opt/fcc/bin >> "$GITHUB_PATH"
 
-      - name: Build toolchain
+      - name: Build compiler and FUZIX SDK tools
         run: |
           set -eux
           root="$PWD/work"
           mkdir -p "$root/src"
-          sudo mkdir -p /opt/fcc
-          sudo chown -R "$USER" /opt/fcc
-
           git clone --depth 1 "$FUZIX_BINTOOLS_REPO" "$root/src/Fuzix-Bintools"
           make -C "$root/src/Fuzix-Bintools" install
 
           git clone --depth 1 "$FUZIX_FCC_REPO" "$root/src/Fuzix-Compiler-Kit"
           if [ "$(uname -s)" = "Darwin" ]; then
             find "$root/src/Fuzix-Compiler-Kit" -name Makefile -exec sed -i.bak 's/-lbsd//g' {} +
+          else
+            sed -i 's/-o cpp -lbsd/-o cpp -Wl,-Bstatic -lbsd -lmd -Wl,-Bdynamic/' \
+              "$root/src/Fuzix-Compiler-Kit/Preprocessor/Makefile"
           fi
           make -C "$root/src/Fuzix-Compiler-Kit" bootstuff
           make -C "$root/src/Fuzix-Compiler-Kit" install
           ln -sf fcc /opt/fcc/bin/cc85
-
-      - name: Build FUZIX runtime files
-        run: |
-          set -eux
-          root="$PWD/work"
-          export PATH="/opt/fcc/bin:$PATH"
+          cc -O2 -include "$GITHUB_WORKSPACE/scripts/fcc-paths.h" \
+            "$root/src/Fuzix-Compiler-Kit/cc.c" -o /opt/fcc/bin/fcc-relocatable
 
           if ! git clone --depth 1 --branch "$FUZIX_REF" "$FUZIX_REPO" "$root/src/FUZIX"; then
-            alt_ref="${FUZIX_REF#v}"
-            git clone --depth 1 --branch "$alt_ref" "$FUZIX_REPO" "$root/src/FUZIX"
+            git clone --depth 1 --branch "${FUZIX_REF#v}" "$FUZIX_REPO" "$root/src/FUZIX"
           fi
-
-          mkdir -p "$root/downloads/z80pack"
-          curl -fL --retry 3 -o "$root/downloads/z80pack/boot.dsk" "$FUZIX_IMAGE_BASE/boot.dsk"
-          curl -fL --retry 3 -o "$root/downloads/z80pack/hd-fuzix.dsk" "$FUZIX_IMAGE_BASE/hd-fuzix.dsk"
-
-          mkdir -p "$root/downloads/v68"
-          curl -fL --retry 3 -o "$root/downloads/v68/v68.tar.gz" "https://fuzix.org/downloads/v68.tar.gz" || true
-          if [ -f "$root/downloads/v68/v68.tar.gz" ]; then
-            tar -C "$root/downloads/v68" -xzf "$root/downloads/v68/v68.tar.gz" || true
-          fi
-
-          mkdir -p "$root/downloads/68knano"
-          curl -fL --retry 3 -o "$root/downloads/68knano/disk.img" "https://fuzix.org/downloads/0.4/68knano/emu-ide.img" || true
-          curl -fL --retry 3 -o "$root/downloads/68knano/fuzix.rom" "https://fuzix.org/downloads/0.4/68knano/fuzix.rom" || true
-
           make -C "$root/src/FUZIX/Standalone" ucp
           make -C "$root/src/FUZIX/Library" tools/binman85 tools/liberror tools/syscall_8080
           make -C "$root/src/FUZIX/Library/libs" -f Makefile.8080
 
-      - name: Build z80pack runtime files
+      - name: Build GNU Make for the SDK
+        run: |
+          set -eux
+          cd work
+          curl -fL --retry 3 -o make.tar.gz https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz
+          echo 'dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3  make.tar.gz' | shasum -a 256 -c
+          tar -xzf make.tar.gz
+          cd make-4.4.1
+          ./configure --disable-nls --without-guile
+          make -j2
+
+      - name: Package SDK
         run: |
           set -eux
           root="$PWD/work"
+          sdk="$root/sdk"
+          arch="${{ matrix.arch }}"
+          mkdir -p "$sdk/toolchain" "$sdk/fuzix/include" "$sdk/fuzix/libs" \
+            "$sdk/fuzix/tools" "$sdk/fuzix/images" dev-dist
+          printf '%s\n' "$arch" > "$sdk/platform"
+          cp -a /opt/fcc/. "$sdk/toolchain/"
+          rm -f "$sdk/toolchain/bin/ar"
+          ln -sf fcc-relocatable "$sdk/toolchain/bin/fcc"
+          cp "$root/make-4.4.1/make" "$sdk/toolchain/bin/make"
+          cp -a "$root/src/FUZIX/Library/include/." "$sdk/fuzix/include/"
+          cp "$root/src/FUZIX/Library/libs/"*.a "$sdk/fuzix/libs/"
+          cp "$root/src/FUZIX/Library/libs/"*.o "$sdk/fuzix/libs/"
+          cp "$root/src/FUZIX/Library/tools/binman85" "$sdk/fuzix/tools/"
+          cp "$root/src/FUZIX/Standalone/ucp" "$sdk/fuzix/"
+          curl -fL --retry 3 -o "$sdk/fuzix/images/boot.dsk" "$FUZIX_IMAGE_BASE/boot.dsk"
+          curl -fL --retry 3 -o "$sdk/fuzix/images/hd-fuzix.dsk" "$FUZIX_IMAGE_BASE/hd-fuzix.dsk"
 
-          git clone --depth 1 "$Z80PACK_REPO" "$root/src/z80pack"
-          if [ -d "$root/src/z80pack/cpmsim/srcsim" ]; then
+          test -x "$sdk/toolchain/bin/fcc-relocatable"
+          test -x "$sdk/toolchain/bin/make"
+          test -x "$sdk/fuzix/tools/binman85"
+          test -x "$sdk/fuzix/ucp"
+          test -s "$sdk/fuzix/libs/crt0_8080.o"
+          test -n "$(ar t "$sdk/fuzix/libs/libc8080.a")"
+          test -n "$(ar t "$sdk/toolchain/lib/8080/lib8080.a")"
+          if [ "$(uname -s)" = "Linux" ]; then
+            needed="$(readelf -d "$sdk/toolchain/lib/cpp")"
+            if grep -Eq 'lib(bsd|md)\.so' <<< "$needed"; then
+              echo 'The SDK preprocessor must not depend on a system libbsd or libmd.' >&2
+              exit 1
+            fi
+          fi
+          tar -C "$sdk" -czf "dev-dist/fuzix-sdk-$arch.tar.gz" platform toolchain fuzix
+
+      - name: Build and package CLI
+        run: |
+          set -eux
+          arch="${{ matrix.arch }}"
+          cargo build --release
+          mkdir -p dist
+          tar -C target/release -czf "dist/fuzix-cli-$arch.tar.gz" fuzix
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-sdk-${{ matrix.arch }}
+          path: dev-dist/*.tar.gz
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-cli-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  emulators:
+    name: Emulators (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: linux-amd64, runner: ubuntu-24.04 }
+          - { arch: linux-arm64, runner: ubuntu-24.04-arm }
+          - { arch: darwin-arm64, runner: macos-latest }
+
+    steps:
+      - name: Install emulator build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git libbsd-dev libboost-dev \
+            libboost-program-options-dev libjpeg-dev make pkg-config tcl zlib1g-dev
+
+      - name: Install emulator build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install make pkg-config
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Build z80pack, Virtual68 and EmulatorKit
+        run: |
+          set -eux
+          git clone --depth 1 https://github.com/udo-munk/z80pack.git z80pack
+          if [ -d z80pack/cpmsim/srcsim ]; then
             (
-              cd "$root/src/z80pack/cpmsim/srcsim"
+              cd z80pack/cpmsim/srcsim
               make || make -f Makefile.linux || make -f Makefile.linuxc
             )
           fi
-          if [ ! -x "$root/src/z80pack/cpmsim/cpmsim" ]; then
-            make -C "$root/src/z80pack"
+          if [ ! -x z80pack/cpmsim/cpmsim ]; then
+            make -C z80pack
           fi
-          make -C "$root/src/z80pack/cpmsim/srctools"
+          make -C z80pack/cpmsim/srctools
 
-      - name: Build EmulatorKit and Virtual68 runtime files
+          git clone --depth 1 https://github.com/EtchedPixels/Virtual68.git Virtual68
+          make -C Virtual68
+          git clone --depth 1 https://codeberg.org/EtchedPixels/EmulatorKit.git EmulatorKit
+          make -C EmulatorKit 68knano
+          make -C EmulatorKit tiny68k || true
+
+      - name: Package each emulator separately
         run: |
           set -eux
-          root="$PWD/work"
-
-          git clone --depth 1 https://github.com/EtchedPixels/Virtual68.git "$root/src/Virtual68"
-          make -C "$root/src/Virtual68"
-          if command -v m68k-linux-gnu-gcc >/dev/null 2>&1; then
-            ( cd "$root/src/Virtual68" && ./makeprom )
-          fi
-
-          git clone --depth 1 https://codeberg.org/EtchedPixels/EmulatorKit.git "$root/src/EmulatorKit"
-          make -C "$root/src/EmulatorKit" 68knano tiny68k || true
-
-      - name: Package release assets
-        run: |
-          set -eux
-          root="$PWD/work"
-          pkg="$PWD/pkg"
-          dist="$PWD/dist"
           arch="${{ matrix.arch }}"
+          mkdir -p dist packages/cpmsim/srctools packages/v68 packages/68knano
+          cp z80pack/cpmsim/cpmsim packages/cpmsim/
+          cp z80pack/cpmsim/srctools/cpmrecv z80pack/cpmsim/srctools/cpmsend packages/cpmsim/srctools/
+          cp -a z80pack/cpmsim/conf packages/cpmsim/
 
-          rm -rf "$pkg" "$dist"
-          mkdir -p "$pkg/toolchain" \
-            "$pkg/fuzix/include" \
-            "$pkg/fuzix/libs" \
-            "$pkg/fuzix/tools" \
-            "$pkg/fuzix/images" \
-            "$pkg/z80pack/srctools" \
-            "$pkg/z80pack/conf" \
-            "$pkg/z80pack/disks" \
-            "$pkg/emulatorkit" \
-            "$dist"
+          cp Virtual68/v68 packages/v68/
+          curl -fL --retry 3 -o v68-media.tar.gz https://fuzix.org/downloads/v68.tar.gz
+          tar -C packages/v68 -xzf v68-media.tar.gz boot.dat disk.img
 
-          cp -a /opt/fcc/. "$pkg/toolchain/"
-          cp -a "$root/src/FUZIX/Library/include/." "$pkg/fuzix/include/"
-          cp "$root/src/FUZIX/Library/libs"/*.a "$pkg/fuzix/libs/"
-          cp "$root/src/FUZIX/Library/libs"/*.o "$pkg/fuzix/libs/"
-          cp "$root/src/FUZIX/Library/tools/binman85" "$pkg/fuzix/tools/binman85"
-          cp "$root/src/FUZIX/Standalone/ucp" "$pkg/fuzix/ucp"
-          cp "$root/downloads/z80pack/boot.dsk" "$pkg/fuzix/images/boot.dsk"
-          cp "$root/downloads/z80pack/hd-fuzix.dsk" "$pkg/fuzix/images/hd-fuzix.dsk"
+          cp EmulatorKit/68knano packages/68knano/
+          curl -fL --retry 3 -o packages/68knano/disk.img https://fuzix.org/downloads/0.4/68knano/emu-ide.img
+          curl -fL --retry 3 -o packages/68knano/68knano.rom https://fuzix.org/downloads/0.4/68knano/fuzix.rom
 
-          for img in "$root/downloads/v68/disk.img" "$root/downloads/v68/fuzix.dsk" "$root/downloads/v68/drive.ide"; do
-            if [ -f "$img" ]; then
-              cp "$img" "$pkg/fuzix/images/v68-disk.img"
-              break
-            fi
+          if [ -x EmulatorKit/tiny68k ]; then
+            mkdir packages/tiny68k
+            cp EmulatorKit/tiny68k packages/v68/disk.img packages/v68/boot.dat packages/tiny68k/
+          fi
+          for package in packages/*; do
+            name="${package##*/}"
+            test -x "$package/$name"
+            tar -C "$package" -czf "dist/fuzix-emulator-$name-$arch.tar.gz" .
           done
 
-          if [ -f "$root/downloads/v68/boot.dat" ]; then
-            cp "$root/downloads/v68/boot.dat" "$pkg/emulatorkit/boot.dat"
-          fi
-
-          if [ -f "$root/downloads/68knano/disk.img" ]; then
-            cp "$root/downloads/68knano/disk.img" "$pkg/fuzix/images/68knano-disk.img"
-          fi
-          if [ -f "$root/downloads/68knano/fuzix.rom" ]; then
-            cp "$root/downloads/68knano/fuzix.rom" "$pkg/emulatorkit/68knano.rom"
-          fi
-
-          cp "$root/src/z80pack/cpmsim/cpmsim" "$pkg/z80pack/cpmsim"
-          cp -a "$root/src/z80pack/cpmsim/conf/." "$pkg/z80pack/conf/"
-          for tool in cpmrecv cpmsend ptp2bin mkdskimg bin2hex cpmr.sh cpmw.sh; do
-            if [ -x "$root/src/z80pack/cpmsim/srctools/$tool" ]; then
-              cp "$root/src/z80pack/cpmsim/srctools/$tool" "$pkg/z80pack/srctools/"
-            fi
-          done
-
-          if [ -x "$root/src/Virtual68/v68" ]; then
-            cp "$root/src/Virtual68/v68" "$pkg/emulatorkit/v68"
-          fi
-          if [ -f "$root/src/Virtual68/boot.dat" ]; then
-            cp "$root/src/Virtual68/boot.dat" "$pkg/emulatorkit/boot.dat"
-          fi
-          if [ -x "$root/src/EmulatorKit/68knano" ]; then
-            cp "$root/src/EmulatorKit/68knano" "$pkg/emulatorkit/68knano"
-          fi
-          if [ -x "$root/src/EmulatorKit/tiny68k" ]; then
-            cp "$root/src/EmulatorKit/tiny68k" "$pkg/emulatorkit/tiny68k"
-          fi
-
-          test -x "$pkg/toolchain/bin/fcc"
-          test -x "$pkg/toolchain/bin/asz80"
-          test -x "$pkg/toolchain/bin/ldz80"
-          test -f "$pkg/fuzix/include/stdio.h"
-          test -d "$pkg/fuzix/include/8080"
-          test -f "$pkg/fuzix/libs/crt0_8080.o"
-          test -f "$pkg/fuzix/libs/libc8080.a"
-          test -x "$pkg/fuzix/tools/binman85"
-          test -x "$pkg/fuzix/ucp"
-          test -s "$pkg/fuzix/images/boot.dsk"
-          test -s "$pkg/fuzix/images/hd-fuzix.dsk"
-          test -x "$pkg/z80pack/cpmsim"
-          test -d "$pkg/z80pack/srctools"
-          test -x "$pkg/emulatorkit/v68"
-
-          tar -C "$pkg/toolchain" -czf "$dist/fuzix-toolchain-$arch.tar.gz" .
-          tar -C "$pkg/fuzix" -czf "$dist/fuzix-runtime-$arch.tar.gz" .
-          tar -C "$pkg/z80pack" -czf "$dist/z80pack-runtime-$arch.tar.gz" .
-          tar -C "$pkg/emulatorkit" -czf "$dist/emulatorkit-runtime-$arch.tar.gz" .
-
-      - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: prebuilt-${{ matrix.arch }}
+          name: release-emulators-${{ matrix.arch }}
           path: dist/*.tar.gz
           if-no-files-found: error
 
   release:
-    name: Publish latest prebuilt release
+    name: Publish CLI, SDK and emulator packages
     runs-on: ubuntu-24.04
-    needs: build
+    needs: [sdk, emulators]
+    permissions:
+      contents: write
     steps:
-      - name: Download packaged assets
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
 
-      - name: Publish release assets
-        uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v2
         with:
           tag_name: prebuilt-latest
-          name: Latest prebuilt runtime
+          name: Latest CLI, SDK and emulator packages
           make_latest: true
           overwrite_files: true
           files: dist/*.tar.gz
+          fail_on_unmatched_files: true

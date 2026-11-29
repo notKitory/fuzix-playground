@@ -11,8 +11,8 @@ pub struct FuzixConfig {
     pub target: TargetConfig,
     #[serde(default)]
     pub disk: DiskConfig,
-    #[serde(default)]
-    pub toolchain: ToolchainConfig,
+    #[serde(default, alias = "toolchain")]
+    pub emulators: EmulatorConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,25 +25,59 @@ pub struct ProjectConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "TargetOptions")]
 pub struct TargetConfig {
-    #[serde(default = "default_cpu")]
     pub cpu: String,
-    #[serde(default = "default_emulator")]
     pub emulator: String,
-    #[serde(default = "default_timeout")]
     pub timeout: u64,
+}
+
+#[derive(Deserialize)]
+struct TargetOptions {
+    cpu: Option<String>,
+    emulator: Option<String>,
+    #[serde(default = "default_timeout")]
+    timeout: u64,
+}
+
+impl From<TargetOptions> for TargetConfig {
+    fn from(options: TargetOptions) -> Self {
+        let mut target = Self::select(options.cpu, options.emulator);
+        target.timeout = options.timeout;
+        target
+    }
+}
+
+impl TargetConfig {
+    pub fn select(cpu: Option<String>, emulator: Option<String>) -> Self {
+        let cpu = cpu.unwrap_or_else(|| {
+            match emulator.as_deref() {
+                Some("68knano" | "v68" | "tiny68k") => "68000",
+                _ => "8080",
+            }
+            .to_string()
+        });
+        let emulator = emulator.unwrap_or_else(|| {
+            match cpu.as_str() {
+                "68000" | "68010" | "68020" => "68knano",
+                _ => "cpmsim",
+            }
+            .to_string()
+        });
+        Self { cpu, emulator, timeout: default_timeout() }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskConfig {
     #[serde(default = "default_boot_image")]
     pub boot_image: String,
-    #[serde(default = "default_root_image")]
-    pub root_image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_image: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolchainConfig {
+pub struct EmulatorConfig {
     #[serde(default = "default_repo")]
     pub repo: String,
     #[serde(default = "default_release")]
@@ -58,24 +92,12 @@ fn default_source() -> String {
     "hello.c".to_string()
 }
 
-fn default_cpu() -> String {
-    "68000".to_string()
-}
-
-fn default_emulator() -> String {
-    "68knano".to_string()
-}
-
 fn default_timeout() -> u64 {
     45
 }
 
 fn default_boot_image() -> String {
     ".fuzix/images/boot.dsk".to_string()
-}
-
-fn default_root_image() -> String {
-    ".fuzix/images/hd-fuzix.dsk".to_string()
 }
 
 fn default_repo() -> String {
@@ -90,12 +112,12 @@ impl Default for DiskConfig {
     fn default() -> Self {
         Self {
             boot_image: default_boot_image(),
-            root_image: default_root_image(),
+            root_image: None,
         }
     }
 }
 
-impl Default for ToolchainConfig {
+impl Default for EmulatorConfig {
     fn default() -> Self {
         Self {
             repo: default_repo(),
@@ -112,13 +134,9 @@ impl Default for FuzixConfig {
                 version: default_version(),
                 source: default_source(),
             },
-            target: TargetConfig {
-                cpu: default_cpu(),
-                emulator: default_emulator(),
-                timeout: default_timeout(),
-            },
+            target: TargetConfig::select(None, None),
             disk: DiskConfig::default(),
-            toolchain: ToolchainConfig::default(),
+            emulators: EmulatorConfig::default(),
         }
     }
 }
@@ -150,11 +168,11 @@ impl FuzixConfig {
     }
 
     /// Load config from file or return default.
-    pub fn load_or_default(start_dir: Option<&Path>) -> (Option<PathBuf>, Self) {
-        match Self::find(start_dir) {
-            Ok(Some((path, config))) => (Some(path), config),
-            _ => (None, Self::default()),
-        }
+    pub fn load_or_default(start_dir: Option<&Path>) -> Result<(Option<PathBuf>, Self)> {
+        Ok(match Self::find(start_dir)? {
+            Some((path, config)) => (Some(path), config),
+            None => (None, Self::default()),
+        })
     }
 
     /// Save configuration to path.

@@ -8,14 +8,24 @@ struct EmulatorInfo {
 
 const EMULATORS: &[EmulatorInfo] = &[
     EmulatorInfo {
+        name: "cpmsim",
+        cpu: "8080 / Z80 (8-bit)",
+        description: "z80pack simulator (default for the bundled 8080 SDK)",
+    },
+    EmulatorInfo {
+        name: "68knano",
+        cpu: "68000 (32-bit)",
+        description: "68K Nano single-board computer (run and shell)",
+    },
+    EmulatorInfo {
         name: "v68",
         cpu: "68000 (32-bit)",
-        description: "Virtual68 platform with software MMU & IDE disk support (Recommended for 68k)",
+        description: "Virtual68 platform (experimental)",
     },
     EmulatorInfo {
         name: "tiny68k",
         cpu: "68000 (32-bit)",
-        description: "Tiny68K Single Board Computer emulation from EmulatorKit",
+        description: "Tiny68K single-board computer (experimental)",
     },
     EmulatorInfo {
         name: "mini68k",
@@ -38,11 +48,6 @@ const EMULATORS: &[EmulatorInfo] = &[
         description: "RCBus Z180 high-speed enhanced Z80 board",
     },
     EmulatorInfo {
-        name: "cpmsim",
-        cpu: "8080 / Z80 (8-bit)",
-        description: "z80pack Cromemco / CP/M system simulator",
-    },
-    EmulatorInfo {
         name: "swt6809",
         cpu: "6809 (8/16-bit)",
         description: "SWTPC 6809 computer system",
@@ -60,16 +65,21 @@ const EMULATORS: &[EmulatorInfo] = &[
 ];
 
 pub fn execute() {
-    println!("{}", "Available Emulators and Targets:".bold());
-    println!("{:<14} {:<20} {}", "EMULATOR".cyan(), "CPU".yellow(), "DESCRIPTION".white());
-    println!("{}", "─".repeat(70));
+    println!("{}", "Emulators and targets".bold());
+    println!("{:<14} {:<20} {:<14} {}", "EMULATOR".cyan(), "CPU".yellow(), "PACKAGE", "DESCRIPTION".white());
+    println!("{}", "─".repeat(86));
 
     for emu in EMULATORS {
-        println!("{:<14} {:<20} {}", emu.name.bold(), emu.cpu, emu.description);
+        let package = match emu.name {
+            "cpmsim" | "v68" => "included",
+            "68knano" | "tiny68k" => "optional",
+            _ => "not included",
+        };
+        println!("{:<14} {:<20} {:<14} {}", emu.name.bold(), emu.cpu, package, emu.description);
     }
 
     println!("\nSet in fuzix.toml:");
     println!("  {}", "[target]".cyan());
-    println!("  emulator = \"v68\"");
-    println!("  cpu = \"68000\"");
+    println!("  emulator = \"cpmsim\"");
+    println!("  cpu = \"8080\"");
 }

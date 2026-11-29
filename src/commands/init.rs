@@ -1,4 +1,4 @@
-use crate::config::{FuzixConfig, CONFIG_FILE_NAME};
+use crate::config::{FuzixConfig, TargetConfig, CONFIG_FILE_NAME};
 use anyhow::{bail, Result};
 use colored::Colorize;
 use std::fs;
@@ -14,12 +14,7 @@ pub fn execute(name: Option<String>, cpu: Option<String>, emulator: Option<Strin
     if let Some(n) = name {
         config.project.name = n;
     }
-    if let Some(c) = cpu {
-        config.target.cpu = c;
-    }
-    if let Some(e) = emulator {
-        config.target.emulator = e;
-    }
+    config.target = TargetConfig::select(cpu, emulator);
 
     config.save(config_path)?;
 
@@ -29,8 +24,9 @@ pub fn execute(name: Option<String>, cpu: Option<String>, emulator: Option<Strin
         let sample_c = r#"#include <stdio.h>
 
 int main(int argc, char **argv) {
+    int i;
     printf("Hello from FUZIX OS!\n");
-    for (int i = 1; i < argc; i++) {
+    for (i = 1; i < argc; i++) {
         printf("arg[%d] = %s\n", i, argv[i]);
     }
     return 0;

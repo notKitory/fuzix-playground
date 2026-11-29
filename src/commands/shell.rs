@@ -9,7 +9,6 @@ pub fn execute(
     config: &FuzixConfig,
     toolchain: &ToolchainManager,
 ) -> Result<()> {
-    toolchain.ensure_installed()?;
     let disk = DiskManager::new(config, toolchain);
     let runner = EmulatorRunner::new(config, toolchain, &disk);
 

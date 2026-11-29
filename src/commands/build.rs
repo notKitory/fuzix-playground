@@ -11,7 +11,7 @@ pub fn execute(
     config: &FuzixConfig,
     toolchain: &ToolchainManager,
 ) -> Result<PathBuf> {
-    toolchain.ensure_installed()?;
+    toolchain.ensure_sdk()?;
     let compiler = Compiler::new(config, toolchain);
 
     if let Some(targets) = make_targets {
