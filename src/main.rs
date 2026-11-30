@@ -3,6 +3,7 @@ mod compiler;
 mod config;
 mod disk;
 mod emulator;
+mod sdk;
 mod toolchain;
 
 use anyhow::Result;
@@ -50,6 +51,22 @@ enum Commands {
         /// Run make targets instead
         #[arg(long, num_args = 0..)]
         make: Option<Vec<String>>,
+        /// FUZIX board name from `fuzix targets`
+        #[arg(long)]
+        platform: Option<String>,
+        /// FUZIX tag, full commit SHA, master or latest
+        #[arg(long)]
+        fuzix: Option<String>,
+        /// Prepare the SDK locally from the exact upstream sources
+        #[arg(long)]
+        from_source: bool,
+    },
+
+    /// List boards and SDK availability for a revision of FUZIX
+    Targets {
+        /// FUZIX tag, full commit SHA or master
+        #[arg(long)]
+        fuzix: Option<String>,
     },
 
     /// Manage files on the FUZIX root disk image
@@ -121,15 +138,26 @@ enum DiskSubcommands {
 
 fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
-    let (_, config) = FuzixConfig::load_or_default(None)?;
+    let (_, mut config) = FuzixConfig::load_or_default(None)?;
     let toolchain = ToolchainManager::new(&config.emulators.repo, &config.emulators.release)?;
 
     match cli.command {
         Commands::Init { name, cpu, emulator } => {
             commands::init::execute(name, cpu, emulator)?;
         }
-        Commands::Build { source, output, make } => {
+        Commands::Build { source, output, make, platform, fuzix, from_source } => {
+            if platform.is_some() {
+                config.target.platform = platform;
+            }
+            if fuzix.is_some() {
+                config.target.fuzix = fuzix;
+            }
+            config.target.from_source = from_source;
             commands::build::execute(source, output, make, &config, &toolchain)?;
+        }
+        Commands::Targets { fuzix } => {
+            let revision = fuzix.as_deref().or(config.target.fuzix.as_deref()).unwrap_or("master");
+            sdk::Registry::new(&toolchain)?.list(revision)?;
         }
         Commands::Disk { sub } => match sub {
             DiskSubcommands::Cp { src, dest, mode } => {

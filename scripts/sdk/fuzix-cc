@@ -1,0 +1,182 @@
+#!/bin/bash
+set -eo pipefail
+
+sdk_bin=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+sdk=$(dirname "$sdk_bin")
+platform=${FUZIX_PLATFORM:?FUZIX_PLATFORM is required}
+case "$platform" in
+    *[!a-zA-Z0-9+_.-]*|.|..) echo "Invalid FUZIX board: $platform" >&2; exit 2 ;;
+esac
+if [[ ! -f "$sdk/boards/$platform" ]]; then
+    echo "The SDK has no usable runtime for $platform" >&2
+    exit 1
+fi
+read -r user_cpu runtime_cpu mode < "$sdk/boards/$platform"
+
+if [[ -n ${FUZIX_BUNDLED_TOOLS:-} ]]; then
+    tools=$FUZIX_BUNDLED_TOOLS/toolchain
+    export PATH="$tools/bin:$tools/m68k/bin:$PATH"
+    if [[ -x "$tools/bin/fcc" ]]; then
+        export FUZIX_FCC_BIN="$tools/bin"
+        export FUZIX_FCC_LIB="$tools/lib"
+    fi
+fi
+if [[ -n ${FUZIX_TOOLCHAIN_BIN:-} ]]; then
+    export PATH="$FUZIX_TOOLCHAIN_BIN:$PATH"
+    if [[ -x "$FUZIX_TOOLCHAIN_BIN/fcc" && -d "$FUZIX_TOOLCHAIN_BIN/../lib" ]]; then
+        export FUZIX_FCC_BIN="$FUZIX_TOOLCHAIN_BIN"
+        export FUZIX_FCC_LIB="$FUZIX_TOOLCHAIN_BIN/../lib"
+    fi
+fi
+make_program=make
+if command -v gmake >/dev/null; then
+    make_program=gmake
+fi
+
+if [[ ${1:-} == --fuzix-make ]]; then
+    shift
+    make_targets=("$@")
+    if [[ $sdk_bin == *"'"* ]]; then
+        echo "Cannot use a versioned SDK from a directory containing an apostrophe with Make" >&2
+        exit 1
+    fi
+    export FUZIX_PLATFORM FUZIX_BUNDLED_TOOLS
+    export FUZIX_CPU="$user_cpu" FUZIX_ROOT="$sdk/sysroots/$runtime_cpu"
+    export FUZIX_CC="'$sdk_bin/fuzix-cc'"
+    export CC="$FUZIX_CC"
+    exec "$make_program" "${make_targets[@]}"
+fi
+
+# The caller's Make variables and jobserver apply to its Makefile only.
+unset MAKEFLAGS MAKEOVERRIDES MFLAGS
+
+phase=link
+output=
+inputs=()
+compile_options=()
+link_options=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -c|-E|-S) phase=$1 ;;
+        -o|-I|-D|-U|-L|-l)
+            if [[ $# -lt 2 ]]; then
+                echo "Missing value for $1" >&2
+                exit 2
+            fi
+            case "$1" in
+                -o) output=$2 ;;
+                -I)
+                    case "$2" in
+                        /*) compile_options+=("-I$2") ;;
+                        *) compile_options+=("-I$PWD/$2") ;;
+                    esac ;;
+                -L)
+                    case "$2" in
+                        /*) link_options+=("-L$2") ;;
+                        *) link_options+=("-L$PWD/$2") ;;
+                    esac ;;
+                -l) link_options+=("-l$2") ;;
+                *) compile_options+=("$1$2") ;;
+            esac
+            shift ;;
+        -o?*) output=${1:2} ;;
+        -I/*) compile_options+=("$1") ;;
+        -I?*) compile_options+=("-I$PWD/${1:2}") ;;
+        -L/*) link_options+=("$1") ;;
+        -L?*) link_options+=("-L$PWD/${1:2}") ;;
+        -l?*|-s) link_options+=("$1") ;;
+        -*) compile_options+=("$1") ;;
+        *) inputs+=("$1") ;;
+    esac
+    shift
+done
+if [[ ${#inputs[@]} -eq 0 || ( "$phase" != link && ${#inputs[@]} -ne 1 ) ]]; then
+    echo "Provide C sources or objects to link, or one input with -c, -S or -E" >&2
+    exit 2
+fi
+
+work=$(mktemp -d /tmp/fuzix-sdk.XXXXXXXX)
+temporary_output=
+cleanup() {
+    rm -rf -- "$work"
+    if [[ -n $temporary_output ]]; then
+        rm -f -- "$temporary_output"
+    fi
+}
+trap cleanup EXIT
+ln -s "$sdk/sysroots/$runtime_cpu" "$work/sysroot"
+export USERCPU="$user_cpu" TARGET="$platform" FUZIX_ROOT="$work/sysroot"
+export FUZIX_SDK_MODE="$mode" FUZIX_SDK_PHASE="$phase" FUZIX_SDK_WORK="$work"
+object_suffix=o
+if [[ $mode == sdcc-z80 ]]; then
+    export FUZIX_SDCC_ROOT="$FUZIX_ROOT/Library"
+    sdcc_help=$(sdcc --help 2>&1 || true)
+    if [[ $sdcc_help == *--sdcccall* ]]; then
+        export FUZIX_SDCCCALL0=1
+    fi
+    object_suffix=rel
+fi
+export FUZIX_SDK_COMPILE_OPTIONS="$work/compile.options" FUZIX_SDK_LINK_OPTIONS="$work/link.options"
+printf '%s\n' 'options=()' > "$FUZIX_SDK_COMPILE_OPTIONS"
+for option in "${compile_options[@]}"; do
+    printf 'options+=(%q)\n' "$option" >> "$FUZIX_SDK_COMPILE_OPTIONS"
+done
+printf '%s\n' 'options=()' > "$FUZIX_SDK_LINK_OPTIONS"
+for option in "${link_options[@]}"; do
+    printf 'options+=(%q)\n' "$option" >> "$FUZIX_SDK_LINK_OPTIONS"
+done
+recipe="$FUZIX_ROOT/recipe.mk"
+objects=()
+count=0
+for input in "${inputs[@]}"; do
+    case "$input" in /*) absolute="$input" ;; *) absolute="$PWD/$input" ;; esac
+    [[ -f "$absolute" ]] || { echo "Input not found: $input" >&2; exit 1; }
+    count=$((count + 1))
+    case "$input" in
+        *.c)
+            cp -- "$absolute" "$work/input$count.c"
+            export FUZIX_SDK_INCLUDE=$(dirname "$absolute")
+            export FUZIX_SDK_INPUT="input$count.c" FUZIX_SDK_OBJECT="input$count.$object_suffix"
+            "$make_program" --no-print-directory -C "$work" -f "$recipe" sdk-compile
+            objects+=("input$count.$object_suffix") ;;
+        *.o|*.a|*.lib|*.rel)
+            if [[ $phase != link ]]; then
+                echo "Expected a C source for $phase" >&2
+                exit 2
+            fi
+            staged="input$count.${input##*.}"
+            if [[ $mode == sdcc-z80 && $input == *.o ]]; then
+                staged="input$count.rel"
+            fi
+            ln -s "$absolute" "$work/$staged"
+            objects+=("$staged") ;;
+        *) echo "Unsupported input: $input" >&2; exit 2 ;;
+    esac
+done
+case "$phase" in
+    link)
+        export FUZIX_SDK_OBJECTS="${objects[*]}"
+        "$make_program" --no-print-directory -C "$work" -f "$recipe" sdk-link
+        result="$work/program"
+        default_output=a.out ;;
+    -c) result="$work/input1.$object_suffix"; default_output=$(basename "${inputs[0]%.c}.o") ;;
+    -S) result="$work/input1.s"; default_output=$(basename "${inputs[0]%.c}.s") ;;
+    -E) result="$work/preprocessed"; default_output=- ;;
+esac
+output=${output:-$default_output}
+if [[ $output == - ]]; then
+    cat -- "$result"
+    exit
+fi
+if [[ -d "$output" ]]; then
+    echo "Output is a directory: $output" >&2
+    exit 1
+fi
+temporary_output=$(mktemp "$(dirname -- "$output")/.fuzix-output.XXXXXXXX")
+cat -- "$result" > "$temporary_output"
+if [[ $phase == link ]]; then
+    chmod 755 "$temporary_output"
+else
+    chmod 644 "$temporary_output"
+fi
+mv -f -- "$temporary_output" "$output"

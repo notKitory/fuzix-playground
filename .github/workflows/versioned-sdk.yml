@@ -1,0 +1,194 @@
+name: Publish versioned FUZIX SDKs
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Optional historical FUZIX tag or commit to add to the queue
+        type: string
+  schedule:
+    - cron: "29 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzix-versioned-sdk-v1
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_FUZIX: https://codeberg.org/EtchedPixels/FUZIX.git
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+      fcc: ${{ steps.plan.outputs.fcc }}
+      bintools: ${{ steps.plan.outputs.bintools }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Find tags and commits that change SDK inputs
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONDONTWRITEBYTECODE: 1
+          REQUESTED_REVISION: ${{ inputs.revision }}
+        run: |
+          git clone --filter=blob:none --no-checkout "$UPSTREAM_FUZIX" "$RUNNER_TEMP/upstream"
+          git -C "$RUNNER_TEMP/upstream" fetch --tags --filter=blob:none origin
+          python3 scripts/sdk/registry.py plan "$RUNNER_TEMP/upstream" "$GITHUB_REPOSITORY" plan.json \
+              --revision "$REQUESTED_REVISION"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("plan.json") as file:
+              plan = json.load(file)
+          print("build=" + str(bool(plan["build"])).lower())
+          print("publish=" + str(plan["publish"]).lower())
+          PY
+          if python3 -c 'import json,sys; sys.exit(not json.load(open("plan.json"))["build"])'; then
+            for project in Fuzix-Compiler-Kit Fuzix-Bintools; do
+              reference=$(git ls-remote --exit-code "https://codeberg.org/EtchedPixels/$project.git" HEAD)
+              commit=$(printf '%s\n' "$reference" | cut -f1)
+              case "$project" in
+                Fuzix-Compiler-Kit) printf 'fcc=%s\n' "$commit" >> "$GITHUB_OUTPUT" ;;
+                Fuzix-Bintools) printf 'bintools=%s\n' "$commit" >> "$GITHUB_OUTPUT" ;;
+              esac
+            done
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.publish == 'true'
+        with:
+          name: sdk-plan
+          path: plan.json
+          if-no-files-found: error
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    name: Build SDKs on ${{ matrix.host }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { host: linux-amd64, runner: ubuntu-24.04 }
+          - { host: linux-arm64, runner: ubuntu-24.04-arm }
+          - { host: darwin-arm64, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    env:
+      SDK_HOST: ${{ matrix.host }}
+      FCC_COMMIT: ${{ needs.plan.outputs.fcc }}
+      BINTOOLS_COMMIT: ${{ needs.plan.outputs.bintools }}
+      PYTHONDONTWRITEBYTECODE: 1
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-plan
+
+      - name: Install build tools on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            byacc bison build-essential flex gputils libbsd-dev libmd-dev make perl pkg-config texinfo
+          for package in cc65 sdcc gcc-arm-none-eabi gcc-riscv64-unknown-elf gcc-xtensa-lx106; do
+            if ! sudo apt-get install -y --no-install-recommends "$package"; then
+              echo "::warning::Optional cross-compiler package unavailable: $package"
+            fi
+          done
+          mkdir -p "$RUNNER_TEMP/cross-bin"
+          for tool in /usr/bin/riscv64-unknown-elf-*; do
+            if [ -x "$tool" ]; then
+              name=${tool##*/riscv64-unknown-elf-}
+              ln -s "$tool" "$RUNNER_TEMP/cross-bin/riscv-unknown-elf-$name"
+            fi
+          done
+          echo "$RUNNER_TEMP/cross-bin" >> "$GITHUB_PATH"
+
+      - name: Install build tools on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install byacc bison flex gputils make pkg-config binutils
+          for package in cc65 sdcc arm-none-eabi-gcc; do
+            if ! brew install "$package"; then
+              echo "::warning::Optional cross-compiler package unavailable: $package"
+            fi
+          done
+          for directory in make/libexec/gnubin bison/bin flex/bin; do
+            echo "$(brew --prefix)/opt/$directory" >> "$GITHUB_PATH"
+          done
+          mkdir -p "$RUNNER_TEMP/cross-bin"
+          ln -s "$(brew --prefix binutils)/bin/gar" "$RUNNER_TEMP/cross-bin/ar"
+          echo "$RUNNER_TEMP/cross-bin" >> "$GITHUB_PATH"
+
+      - name: Prepare the reusable compiler bundle
+        run: |
+          sudo mkdir -p /opt/fcc/bin
+          sudo chown -R "$(id -un)" /opt/fcc
+          scripts/sdk/toolchains "$SDK_HOST" "$RUNNER_TEMP/tools" "$FCC_COMMIT" "$BINTOOLS_COMMIT"
+          python3 scripts/sdk/registry.py tools "$RUNNER_TEMP/tools" "$SDK_HOST" dist
+
+      - name: Package upstream runtimes and check the existing example
+        run: |
+          git init --quiet "$RUNNER_TEMP/upstream"
+          while IFS= read -r commit; do
+            if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Invalid commit in plan" >&2
+              exit 1
+            fi
+            git -C "$RUNNER_TEMP/upstream" fetch --depth=1 "$UPSTREAM_FUZIX" "$commit"
+            git -C "$RUNNER_TEMP/upstream" archive --format=tar "$commit" > "$RUNNER_TEMP/fuzix-source.tar"
+            mkdir -p "$RUNNER_TEMP/source-$commit" "dist/$commit"
+            tar -xf "$RUNNER_TEMP/fuzix-source.tar" -C "$RUNNER_TEMP/source-$commit"
+            if [ "$SDK_HOST" = linux-amd64 ]; then
+              kit="$RUNNER_TEMP/kit-$commit"
+              mkdir -p "$kit/source" "$kit/support/scripts/sdk"
+              tar -xf "$RUNNER_TEMP/fuzix-source.tar" -C "$kit/source"
+              cp scripts/sdk/{package.py,recipe.mk,fuzix-cc} "$kit/support/scripts/sdk/"
+              cp hello.c "$kit/support/"
+              printf '%s\n' "$commit" > "$kit/commit"
+              tar -C "$kit" -cf - commit source support | gzip -n > "dist/$commit/fuzix-source.tar.gz"
+            fi
+            python3 scripts/sdk/package.py "$RUNNER_TEMP/source-$commit" --commit "$commit" \
+                --host "$SDK_HOST" --tools "$RUNNER_TEMP/tools" --output "dist/$commit"
+          done < <(python3 -c 'import json; print(*json.load(open("plan.json"))["build"], sep="\n")')
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk-${{ matrix.host }}
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, build]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.publish == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-plan
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build == 'true'
+        with:
+          pattern: sdk-*-*
+          path: reports
+      - name: Publish SDKs before advancing the catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONDONTWRITEBYTECODE: 1
+        run: python3 scripts/sdk/registry.py publish "$GITHUB_REPOSITORY" plan.json reports

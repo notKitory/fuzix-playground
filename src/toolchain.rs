@@ -9,7 +9,7 @@ use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tar::Archive;
 
-const SDK_REPO: &str = "notKitory/fuzix-sh";
+pub(crate) const SDK_REPO: &str = "notKitory/fuzix-sh";
 const SDK_RELEASE: &str = "prebuilt-latest";
 
 pub struct ToolchainManager {
@@ -36,6 +36,14 @@ impl ToolchainManager {
 
     fn sdk_dir(&self) -> PathBuf {
         self.base_dir.join("sdk-packages").join(self.arch).join(SDK_RELEASE)
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        self.arch
+    }
+
+    pub(crate) fn registry_cache(&self, repo: &str) -> PathBuf {
+        self.base_dir.join("versioned-sdk").join(repo).join(self.arch)
     }
 
     pub fn toolchain_dir(&self) -> PathBuf {
@@ -99,7 +107,7 @@ impl ToolchainManager {
         ])
     }
 
-    fn check_platform(&self, directory: &Path) -> Result<()> {
+    pub(crate) fn check_platform(&self, directory: &Path) -> Result<()> {
         let platform = fs::read_to_string(directory.join("platform"))
             .context("The SDK platform file is missing")?;
         if platform.trim() != self.arch {
@@ -140,17 +148,21 @@ impl ToolchainManager {
     }
 }
 
-fn request_asset(repo: &str, release: &str, asset: &str) -> std::result::Result<ureq::Response, ureq::Error> {
+pub(crate) fn request_asset(repo: &str, release: &str, asset: &str) -> std::result::Result<ureq::Response, ureq::Error> {
+    asset_request(repo, release, asset).call()
+}
+
+pub(crate) fn asset_request(repo: &str, release: &str, asset: &str) -> ureq::Request {
     let url = if release == "latest" {
         format!("https://github.com/{repo}/releases/latest/download/{asset}")
     } else {
         format!("https://github.com/{repo}/releases/download/{release}/{asset}")
     };
     eprintln!("Downloading {asset}");
-    ureq::get(&url).call()
+    ureq::get(&url)
 }
 
-fn unpack_asset(response: ureq::Response, asset: &str, destination: &Path) -> Result<()> {
+pub(crate) fn unpack_asset(response: ureq::Response, asset: &str, destination: &Path) -> Result<()> {
     let bar = response.header("Content-Length").and_then(|length| length.parse().ok())
         .map_or_else(ProgressBar::new_spinner, ProgressBar::new);
     bar.set_style(ProgressStyle::with_template("  {spinner:.green} {bytes} {binary_bytes_per_sec}")?);
@@ -160,7 +172,7 @@ fn unpack_asset(response: ureq::Response, asset: &str, destination: &Path) -> Re
     result.with_context(|| format!("Could not extract package {asset}"))
 }
 
-fn install_directory(destination: &Path, install: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+pub(crate) fn install_directory(destination: &Path, install: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let parent = destination.parent().context("Missing cache directory")?;
     fs::create_dir_all(parent)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();

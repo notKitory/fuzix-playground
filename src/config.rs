@@ -31,12 +31,20 @@ pub struct TargetConfig {
     pub cpu: String,
     pub emulator: String,
     pub timeout: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fuzix: Option<String>,
+    #[serde(skip)]
+    pub from_source: bool,
 }
 
 #[derive(Deserialize)]
 struct TargetOptions {
     cpu: Option<String>,
     emulator: Option<String>,
+    platform: Option<String>,
+    fuzix: Option<String>,
     #[serde(default = "default_timeout")]
     timeout: u64,
 }
@@ -45,6 +53,8 @@ impl From<TargetOptions> for TargetConfig {
     fn from(options: TargetOptions) -> Self {
         let mut target = Self::select(options.cpu, options.emulator);
         target.timeout = options.timeout;
+        target.platform = options.platform;
+        target.fuzix = options.fuzix;
         target
     }
 }
@@ -67,7 +77,9 @@ impl TargetConfig {
             }
             .to_string()
         });
-        Self { cpu, emulator, timeout: default_timeout() }
+        Self {
+            cpu, emulator, timeout: default_timeout(), platform: None, fuzix: None, from_source: false,
+        }
     }
 
     pub fn is_m68k(&self) -> bool {

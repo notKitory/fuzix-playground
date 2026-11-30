@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Package the application runtimes of one upstream FUZIX revision."""
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+SCHEMA = 1
+NAME = re.compile(r"[A-Za-z0-9+_.-]+")
+CPU_SETTING = re.compile(r"^\s*(?:export\s+)?(CPU|USERCPU)\s*[:?+]?=\s*([\w-]+)\s*(?:#.*)?$", re.M)
+LOAD = re.compile(r"^[ \t]*#[ \t]*define[ \t]+PROGLOAD[ \t]+([^\n/]+)", re.M)
+EXEC16 = {
+    "8080": (1, 0), "8085": (1, 1), "z80": (1, 2), "ez80_z80": (1, 2),
+    "6800": (2, None), "6803": (2, None), "6303": (2, None), "68hc11": (2, None),
+    "6502": (3, None), "65c816": (3, None), "6809": (4, None), "r2k": (5, None),
+    "8086": (8, None),
+}
+LEGACY_RULE = re.compile(r"^\s*(ROOT|PLATFORM|CC|CFLAGS|ASM|AS|LINKER|LINKER_OPT|LINKER_TAIL|LIBGCCDIR|CRT0|ELF2FUZIX)\s*[:?+]?=")
+
+
+class Unavailable(Exception):
+    pass
+
+
+def command(args, *, cwd=None, env=None):
+    result = subprocess.run(args, cwd=cwd, env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    print(result.stdout, end="", flush=True)
+    if result.returncode:
+        for line in result.stdout.splitlines():
+            if "fatal error:" in line or "Unknown symbol" in line or "not found" in line:
+                raise Unavailable(line.strip())
+        raise Unavailable(f"{Path(args[0]).name} exited with status {result.returncode}")
+    return result.stdout
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+def inventory(source):
+    platforms = {}
+    for directory in sorted((source / "Kernel").glob("platform-*")) + sorted(
+        (source / "Kernel" / "platform").glob("platform-*")
+    ):
+        if not directory.is_dir():
+            continue
+        name = directory.name.removeprefix("platform-")
+        if not NAME.fullmatch(name) or name in (".", ".."):
+            raise ValueError(f"Invalid upstream board name {name!r}")
+        target = directory / "target.mk"
+        settings = dict(CPU_SETTING.findall(target.read_text(errors="replace"))) if target.is_file() else {}
+        if not settings:
+            # Some historical ports selected a CPU in a board Makefile.
+            makefile = directory / "Makefile"
+            if makefile.is_file():
+                settings = dict(CPU_SETTING.findall(makefile.read_text(errors="replace")))
+        config = directory / "config.h"
+        loads = sorted({value.strip() for value in LOAD.findall(config.read_text(errors="replace"))}) if config.is_file() else []
+        cpu = settings.get("CPU")
+        platforms[name] = {"cpu": cpu, "user_cpu": settings.get("USERCPU", cpu), "progload": loads}
+    return platforms
+
+
+def archive_directory(source, archive):
+    def normalize(entry):
+        entry.uid = entry.gid = 0
+        entry.uname = entry.gname = ""
+        entry.mtime = 0
+        return entry
+
+    with archive.open("wb") as output, gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w") as tar:
+            for item in sorted(source.iterdir()):
+                tar.add(item, arcname=item.name, filter=normalize)
+
+
+def digest(path):
+    hashed = hashlib.sha256()
+    with path.open("rb") as archive:
+        for block in iter(lambda: archive.read(1024 * 1024), b""):
+            hashed.update(block)
+    return hashed.hexdigest()
+
+
+def environment(tools):
+    env = os.environ.copy()
+    if tools:
+        root = tools.resolve() / "toolchain"
+        env["FUZIX_BUNDLED_TOOLS"] = str(tools.resolve())
+        env["PATH"] = os.pathsep.join([str(root / "bin"), str(root / "m68k" / "bin"), env["PATH"]])
+        if (root / "bin" / "fcc").is_file():
+            env["FUZIX_FCC_BIN"] = str(root / "bin")
+            env["FUZIX_FCC_LIB"] = str(root / "lib")
+    if env.get("FUZIX_TOOLCHAIN_BIN"):
+        binary = Path(env["FUZIX_TOOLCHAIN_BIN"]).resolve()
+        env["FUZIX_TOOLCHAIN_BIN"] = str(binary)
+        env["PATH"] = os.pathsep.join([str(binary), env["PATH"]])
+        if (binary / "fcc").is_file() and (binary.parent / "lib").is_dir():
+            env["FUZIX_FCC_BIN"] = str(binary)
+            env["FUZIX_FCC_LIB"] = str(binary.parent / "lib")
+    return env
+
+
+def build_host_helpers(source, env, make):
+    library = source / "Library"
+    makefile = library / "Makefile"
+    if makefile.is_file():
+        lines = makefile.read_text(errors="replace")
+        helpers = sorted(set(re.findall(r"^(tools/[\w-]+):", lines, re.M)))
+        if helpers:
+            try:
+                command([make, "-k", "-C", library, *helpers], env=env)
+            except Unavailable:
+                # Individual runtimes still build when their own helpers succeeded.
+                pass
+    if (source / "Standalone/elf2aout.c").is_file():
+        try:
+            command([make, "-C", source / "Standalone", "elf2aout"], env=env)
+        except Unavailable:
+            pass
+
+
+def rules_for(source, user_cpu):
+    for directory in ("Target", "Applications"):
+        candidate = source / directory / f"rules.{user_cpu}"
+        if candidate.is_file():
+            return candidate.read_text()
+    candidate = source / "Applications/util" / f"Makefile.{user_cpu}"
+    if candidate.is_file():
+        text = re.sub(r"\\\n[ \t]*", " ", candidate.read_text())
+        declarations = [line for line in text.splitlines() if LEGACY_RULE.match(line)]
+        variables = {LEGACY_RULE.match(line)[1] for line in declarations}
+        if {"CC", "LINKER", "CRT0"} <= variables:
+            return "\n".join(declarations).replace("../../Library", "$(FUZIX_ROOT)/Library") + "\n"
+    return None
+
+
+def prepare_sdcc(source, directory, env):
+    original = (source / "Library/tools/fcc.c").read_text()
+    patched, changed = re.subn(r'FCC_DIR\s+("[^"\n]+")', r'fuzix_sdk_path(\1)', original)
+    # Leave the unused macro alone and redirect every path in the driver.
+    patched = re.sub(r"^#define\s+fuzix_sdk_path\([^\n]+\n", "", patched, flags=re.M)
+    if changed < 2:
+        raise Unavailable("The historical SDCC driver uses an unknown runtime layout")
+    patched = patched.replace(
+        'add_argument("sdcc");',
+        'add_argument("sdcc");\n'
+        '    if (getenv("FUZIX_SDCCCALL0")) {\n'
+        '        add_argument("--sdcccall");\n'
+        '        add_argument("0");\n'
+        '    }',
+        1,
+    )
+    replacement = """
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static const char *fuzix_sdk_path(const char *suffix)
+{
+    const char *root = getenv("FUZIX_SDCC_ROOT");
+    if (!root)
+        exit(1);
+    size_t size = strlen(root) + strlen(suffix) + 1;
+    char *path = malloc(size);
+    if (!path)
+        exit(1);
+    snprintf(path, size, "%s%s", root, suffix);
+    return path;
+}
+"""
+    driver_source = directory / "fcc-sdcc.c"
+    driver_source.write_text(replacement + patched)
+    driver = directory / "fcc-sdcc"
+    command([env.get("HOSTCC", "cc"), "-o", driver, driver_source], env=env)
+    return driver
+
+
+def prepare_runtime(source, sdk, directory, runtime_cpu, env, make, mode, compiler):
+    library = source / "Library"
+    makefile = library / "libs" / f"Makefile.{runtime_cpu}"
+    if not makefile.is_file():
+        raise Unavailable(f"No upstream libc recipe for {runtime_cpu}")
+    work = directory / runtime_cpu
+    work.mkdir()
+    for name in ("Applications", "Kernel", "Standalone", "Target", "Tools", "version.mk"):
+        if (source / name).exists():
+            (work / name).symlink_to(source / name)
+    shutil.copytree(library, work / "Library", symlinks=True)
+    for header in ("userstructs.h", "drivewire.h"):
+        exported = source / "Kernel/include" / header
+        if exported.is_file():
+            include = work / "Library/include/sys"
+            include.mkdir(exist_ok=True)
+            shutil.copy2(exported, include / header)
+    profile_env = {**env, "FUZIX_ROOT": str(work), "CPU": runtime_cpu, "USERCPU": runtime_cpu}
+    assignments = []
+    if mode == "sdcc-z80":
+        driver = prepare_sdcc(source, work, env)
+        tools = work / "Library/tools"
+        for name in ("binman", "relocbin"):
+            if not (tools / name).is_file():
+                raise Unavailable(f"The historical SDCC runtime needs {name}")
+        (work / "Library/bin").symlink_to("tools")
+        profile_env["FUZIX_SDCC_ROOT"] = str(work / "Library")
+        profile_env["FUZIX_CCOPTS"] = "-O2"
+        help_output = subprocess.run(["sdcc", "--help"], env=env, capture_output=True, text=True)
+        if "--sdcccall" in help_output.stdout + help_output.stderr:
+            profile_env["FUZIX_SDCCCALL0"] = "1"
+        assignments.append(f"CC={driver} -mz80")
+    elif compiler == "m68k-elf-gcc":
+        # GCC 15+ defaults to C23, whereas the FUZIX library still uses old declarations.
+        assignments.append("CC=m68k-elf-gcc -std=gnu11")
+    command([make, "-C", work / "Library/libs", "-f", makefile.name, *assignments], env=profile_env)
+
+    root = sdk / "sysroots" / runtime_cpu
+    dest = root / "Library"
+    dest.mkdir(parents=True)
+    shutil.copytree(work / "Library/include", dest / "include", ignore_dangling_symlinks=True)
+    if (library / "link").is_dir():
+        shutil.copytree(library / "link", dest / "link", ignore_dangling_symlinks=True)
+    (dest / "libs").mkdir()
+    for path in (work / "Library/libs").iterdir():
+        if path.is_file() and path.suffix in (".a", ".lib", ".o", ".rel", ".cfg", ".ld", ".link"):
+            shutil.copy2(path, dest / "libs" / path.name)
+    if not any(
+        path.is_file() and path.suffix in (".a", ".lib")
+        for path in (dest / "libs").glob("*")
+    ):
+        raise Unavailable(f"The {runtime_cpu} recipe produced no C runtime library")
+    for path in library.glob("*.ld"):
+        shutil.copy2(path, dest)
+    (dest / "tools").mkdir()
+    for path in (library / "tools").iterdir():
+        if path.is_file() and os.access(path, os.X_OK) and path.suffix == "":
+            shutil.copy2(path, dest / "tools")
+    if mode == "sdcc-z80":
+        shutil.copy2(driver, dest / "tools")
+        (dest / "bin").symlink_to("tools")
+    (root / "Standalone").mkdir()
+    converter = source / "Standalone/elf2aout"
+    if converter.is_file():
+        shutil.copy2(converter, root / "Standalone")
+    shutil.copy2(HERE / "recipe.mk", root / "recipe.mk")
+
+
+def validate_program(program, info, compiler):
+    data = program.read_bytes()[:32]
+    if len(data) < 16:
+        raise Unavailable("The linker produced an empty or truncated executable")
+    cpu = info["user_cpu"]
+    if cpu in EXEC16:
+        architecture, features = EXEC16[cpu]
+        if data[:2] not in (b"\xa8\x80", b"\x80\xa8") or data[2] != architecture:
+            raise Unavailable(f"The executable header does not match the {cpu} FUZIX ABI")
+        if features is not None and data[3] != features:
+            raise Unavailable(f"The executable declares incompatible {cpu} CPU features")
+        loads = {
+            int(load.rstrip("uUlL"), 16) for load in info["progload"]
+            if re.fullmatch(r"0[xX][\da-fA-F]+[uUlL]*", load)
+        }
+        base = data[4] << 8
+        if loads and base and loads != {base}:
+            raise Unavailable(f"Executable base {base:#06x} does not match PROGLOAD " +
+                              "/".join(f"{load:#06x}" for load in sorted(loads)))
+    elif cpu == "armm0" and (data[:6] != b"\x7fELF\x01\x01" or data[18:20] != b"\x28\x00"):
+        raise Unavailable("The Pico application linker did not produce a 32-bit ARM ELF")
+    elif cpu == "68000" and data[:2] != b"\x03\xd0" and not (
+        compiler == "m68k-uclinux-gcc" and data.startswith(b"bFLT")
+    ):
+        raise Unavailable("The Motorola linker did not produce a FUZIX executable")
+
+
+def package(source, commit, host, tools, output, make, board=None):
+    version = {"schema": SCHEMA, "commit": commit, "host": host, "targets": inventory(source)}
+    if not version["targets"]:
+        raise ValueError("No FUZIX platform directories found")
+    if board is not None:
+        if board not in version["targets"]:
+            raise ValueError(f"Board {board!r} does not exist in this revision")
+        version["targets"] = {board: version["targets"][board]}
+    env = environment(tools)
+    output.mkdir(parents=True, exist_ok=True)
+    build_host_helpers(source, env, make)
+
+    with tempfile.TemporaryDirectory(prefix="fuzix-sdk-", dir="/tmp") as temporary:
+        work = Path(temporary)
+        sdk = work / "sdk"
+        for name in ("bin", "boards", "sysroots"):
+            (sdk / name).mkdir(parents=True)
+        shutil.copy2(HERE / "fuzix-cc", sdk / "bin")
+        (sdk / "commit").write_text(commit + "\n")
+        (sdk / "platform").write_text(host + "\n")
+        for name in ("LICENCE", "LICENSE", "COPYING"):
+            if (source / name).is_file():
+                shutil.copy2(source / name, sdk)
+        runtimes = {}
+        recipes = {}
+        for board, info in version["targets"].items():
+            print(f"::group::{board} ({info['user_cpu']})", flush=True)
+            profile = sdk / "boards" / board
+            try:
+                user_cpu = info["user_cpu"]
+                if not user_cpu or not NAME.fullmatch(user_cpu):
+                    raise Unavailable("The upstream platform does not declare a userspace CPU")
+                rules = rules_for(source, user_cpu)
+                fallback = user_cpu in ("8080", "z80") and not (source / "Target/rules.z80").is_file()
+                fallback = fallback and (source / "Library/libs/crt0_8080.s").is_file()
+                fixed_0100 = all(load.lower().rstrip("ul") in ("0x100", "0x0100") for load in info["progload"])
+                old_sdcc = user_cpu == "z80" and rules is None and (source / "Library/tools/fcc.c").is_file()
+                if old_sdcc and (not fallback or not fixed_0100):
+                    mode = "sdcc-z80"
+                    runtime_cpu = "z80"
+                elif fallback:
+                    mode = "fcc-v04"
+                    runtime_cpu = "8080"
+                else:
+                    mode = "upstream"
+                    runtime_cpu = user_cpu
+                if mode == "upstream" and rules is None:
+                    raise Unavailable(f"No upstream application linker rules for {user_cpu}")
+                probe_rules = work / "probe-rules.mk"
+                probe_rules.write_text(rules or "")
+                probe_env = {
+                    **env, "USERCPU": user_cpu, "TARGET": board, "FUZIX_ROOT": str(source),
+                    "FUZIX_SDK_MODE": mode, "FUZIX_SDK_RULES": str(probe_rules),
+                }
+                make_output = command([make, "-s", "-f", HERE / "recipe.mk", "sdk-compiler"], env=probe_env)
+                compiler = next((line[9:] for line in make_output.splitlines() if line.startswith("FUZIX_CC=")), "")
+                if not compiler:
+                    raise Unavailable(f"The {user_cpu} application rules do not specify a compiler")
+                compiler_path = shutil.which(compiler, path=env["PATH"])
+                if not compiler_path:
+                    raise Unavailable(f"No {compiler} cross-compiler on {host}")
+                if runtime_cpu not in runtimes:
+                    try:
+                        prepare_runtime(source, sdk, work, runtime_cpu, env, make, mode, compiler)
+                    except Unavailable as error:
+                        runtimes[runtime_cpu] = str(error).replace(str(work), "$BUILD").replace(str(source), "$SOURCE")
+                    else:
+                        runtimes[runtime_cpu] = None
+                if runtimes[runtime_cpu]:
+                    raise Unavailable(f"Runtime {runtime_cpu}: {runtimes[runtime_cpu]}")
+                root = sdk / "sysroots" / runtime_cpu
+                if rules and mode == "upstream" and runtime_cpu not in recipes:
+                    (root / "rules.mk").write_text(rules)
+                    recipes[runtime_cpu] = rules
+                profile.write_text(f"{user_cpu} {runtime_cpu} {mode}\n")
+                target_env = {
+                    **env, "FUZIX_PLATFORM": board, "USERCPU": user_cpu, "TARGET": board,
+                    "FUZIX_ROOT": str(root), "FUZIX_SDK_MODE": mode,
+                }
+                example = work / "hello"
+                example.unlink(missing_ok=True)
+                command([sdk / "bin/fuzix-cc", HERE.parent.parent / "hello.c", "-o", example], env=target_env)
+                validate_program(example, info, compiler)
+                bundled = tools and Path(compiler_path).is_relative_to(tools.resolve())
+                status = "bundled" if bundled else "local"
+                detail = compiler if bundled else f"Install {compiler} and its matching tools, then put them on PATH"
+            except Unavailable as error:
+                profile.unlink(missing_ok=True)
+                status = "unavailable"
+                detail = str(error).replace(str(work), "$BUILD").replace(str(source), "$SOURCE")
+            finally:
+                print("::endgroup::", flush=True)
+            info["availability"] = {"status": status, "detail": detail}
+            print(f"{board}: {status} ({detail})", flush=True)
+
+        if any((sdk / "boards").iterdir()):
+            used = {profile.read_text().split()[1] for profile in (sdk / "boards").iterdir()}
+            for root in (sdk / "sysroots").iterdir():
+                if root.name not in used:
+                    shutil.rmtree(root)
+            asset = output / f"fuzix-sdk-{host}.tar.gz"
+            archive_directory(sdk, asset)
+            version["package"] = {"asset": asset.name}
+        write_json(output / f"report-{host}.json", version)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--commit")
+    parser.add_argument("--host")
+    parser.add_argument("--tools", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--make", default=shutil.which("gmake") or "make")
+    parser.add_argument("--board")
+    parser.add_argument("--copy-source", action="store_true")
+    args = parser.parse_args()
+    if not args.commit:
+        json.dump(inventory(args.source.resolve()), sys.stdout, indent=2, sort_keys=True)
+        print()
+        return
+    if not args.host or args.output is None:
+        parser.error("--commit requires --host and --output")
+    if args.copy_source:
+        with tempfile.TemporaryDirectory(prefix="fuzix-source-", dir="/tmp") as temporary:
+            source = Path(temporary) / "source"
+            shutil.copytree(args.source.resolve(), source, symlinks=True)
+            package(source, args.commit, args.host, args.tools, args.output.resolve(), args.make, args.board)
+    else:
+        package(args.source.resolve(), args.commit, args.host, args.tools, args.output.resolve(), args.make, args.board)
+
+
+if __name__ == "__main__":
+    main()

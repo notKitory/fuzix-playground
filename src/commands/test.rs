@@ -15,6 +15,9 @@ pub fn execute(
     config: &FuzixConfig,
     toolchain: &ToolchainManager,
 ) -> Result<u8> {
+    if config.target.platform.is_some() || config.target.fuzix.is_some() {
+        anyhow::bail!("fuzix test uses fixed emulator images. Use fuzix build for versioned SDKs");
+    }
     let mut effective_config = config.clone();
     if let Some(emulator) = emulator_override {
         effective_config.target.emulator = emulator;

@@ -56,12 +56,27 @@ Enter `0` at `bootdev:` for `cpmsim`, or `1` for 68K Nano. Log in as `root`. Pre
 | --- | --- |
 | `fuzix init` | Initializes a new FUZIX project and creates `fuzix.toml`. |
 | `fuzix build [source.c]` | Compiles a C source file or invokes `make` with native FUZIX toolchain. |
+| `fuzix targets [--fuzix REV]` | Lists boards and SDK availability for a FUZIX revision. |
 | `fuzix test [source.c]` | Automatically compiles, injects binary into disk image, and runs test. |
 | `fuzix run <cmd> [args...]` | Runs a command inside the FUZIX emulator and captures output. |
 | `fuzix shell` | Opens an interactive PTY terminal session with the emulator. |
 | `fuzix disk cp <host> <fuzix>` | Injects a host file into the FUZIX root disk image (via `ucp`). |
 | `fuzix disk ls [path]` | Lists files on the FUZIX disk image (default: `/bin`). |
 | `fuzix emulators` | Lists supported emulators and boards from EmulatorKit. |
+
+### Versioned SDKs
+
+```sh
+fuzix targets --fuzix v0.4
+fuzix build --fuzix v0.4 --platform z80pack hello.c
+fuzix build --fuzix v0.4 --platform z80pack --make
+```
+
+Set `platform = "z80pack"` and `fuzix = "v0.4"` under `[target]` to save this selection. Use a full FUZIX commit hash for an exact revision. `master` selects the most recent catalogued mainline commit and `latest` selects the most recent available SDK for the board and host. The CLI prints the commit it used. The Make path supplies `CC`, `FUZIX_CC`, `FUZIX_CPU` and `FUZIX_ROOT`.
+
+`bundled` means a prebuilt compiler is included, `local` means a compatible compiler must be on `PATH`, and `unavailable` includes the build failure or missing upstream recipe. Use `--from-source` to prepare the SDK on your machine with Python 3.10+, Bash, GNU Make, a host C compiler and the required cross-tools. Set `FUZIX_TOOLCHAIN_BIN` to use a specific tools directory.
+
+The workflow indexes every upstream tag and builds once per commit when tags share a SHA. After the initial `master` snapshot, it updates the SDK for commits that change platform code, headers, runtimes or build rules. Each indexed revision gets a source SDK and a build result for each board and host. The catalog becomes available after the first successful publication. `FUZIX_SDK_REPO=owner/repo` selects the registry of a fork. Versioned SDKs compile applications. `fuzix test` uses the legacy fixed emulator images. [Versioned SDK workflow](.github/workflows/versioned-sdk.yml)
 
 ---
 
