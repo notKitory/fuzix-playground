@@ -1,3 +1,4 @@
+use crate::bundle::Bundles;
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -18,6 +19,7 @@ pub struct ToolchainManager {
     repo: String,
     release: String,
     emulator_cache: PathBuf,
+    bundles: Bundles,
 }
 
 impl ToolchainManager {
@@ -31,7 +33,8 @@ impl ToolchainManager {
         let emulator_cache = base_dir.join("emulator-packages").join(arch)
             .join(format!("{:016x}", hash.finish()));
 
-        Ok(Self { base_dir, arch, repo: repo.to_string(), release: release.to_string(), emulator_cache })
+        let bundles = Bundles::new(base_dir.join("full-sdk"), arch);
+        Ok(Self { base_dir, arch, repo: repo.to_string(), release: release.to_string(), emulator_cache, bundles })
     }
 
     fn sdk_dir(&self) -> PathBuf {
@@ -44,6 +47,20 @@ impl ToolchainManager {
 
     pub(crate) fn registry_cache(&self, repo: &str) -> PathBuf {
         self.base_dir.join("versioned-sdk").join(repo).join(self.arch)
+    }
+
+    pub(crate) fn bundled_file(&self, repo: &str, release: &str, asset: &str) -> Result<Option<PathBuf>> {
+        self.bundles.file(repo, release, asset)
+    }
+
+    pub(crate) fn unpack_package(&self, repo: &str, release: &str, asset: &str, directory: &Path) -> Result<()> {
+        if let Some(path) = self.bundled_file(repo, release, asset)? {
+            return Archive::new(GzDecoder::new(fs::File::open(path)?)).unpack(directory)
+                .with_context(|| format!("Could not extract bundled package {asset}"));
+        }
+        let response = request_asset(repo, release, asset)
+            .with_context(|| format!("Could not download {release}/{asset}"))?;
+        unpack_asset(response, asset, directory)
     }
 
     pub fn toolchain_dir(&self) -> PathBuf {
@@ -63,13 +80,12 @@ impl ToolchainManager {
     }
 
     pub fn ensure_sdk(&self) -> Result<()> {
+        self.bundles.ensure(SDK_REPO)?;
         let sdk = self.sdk_dir();
         if !sdk.is_dir() {
             let asset = format!("fuzix-sdk-{}.tar.gz", self.arch);
             install_directory(&sdk, |work| {
-                let response = request_asset(SDK_REPO, SDK_RELEASE, &asset)
-                    .with_context(|| format!("Could not download the FUZIX SDK package {asset}"))?;
-                unpack_asset(response, &asset, work)?;
+                self.unpack_package(SDK_REPO, SDK_RELEASE, &asset, work)?;
                 self.check_sdk(work)
             })?;
         }
@@ -77,6 +93,7 @@ impl ToolchainManager {
     }
 
     pub fn ensure_m68k_sdk(&self) -> Result<PathBuf> {
+        self.bundles.ensure(SDK_REPO)?;
         let sdk = self.base_dir.join("sdk-packages").join(self.arch).join("m68k").join(SDK_RELEASE);
         let required = &[
             "bin/m68k-elf-gcc", "bin/fuzix-m68k-cc", "fuzix/tools/elf2aout",
@@ -86,9 +103,7 @@ impl ToolchainManager {
         if !sdk.is_dir() {
             let asset = format!("fuzix-sdk-m68k-{}.tar.gz", self.arch);
             install_directory(&sdk, |work| {
-                let response = request_asset(SDK_REPO, SDK_RELEASE, &asset)
-                    .with_context(|| format!("Could not download the Motorola SDK package {asset}"))?;
-                unpack_asset(response, &asset, work)?;
+                self.unpack_package(SDK_REPO, SDK_RELEASE, &asset, work)?;
                 self.check_platform(work)?;
                 require_files(work, required)
             })?;
@@ -120,6 +135,7 @@ impl ToolchainManager {
         if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)) {
             bail!("Invalid emulator name: {name:?}");
         }
+        self.bundles.ensure(&self.repo)?;
         let directory = self.emulator_cache.join(name);
         let needed = match name {
             "cpmsim" => &["cpmsim", "srctools/cpmrecv", "srctools/cpmsend"][..],
@@ -130,10 +146,20 @@ impl ToolchainManager {
         if !directory.is_dir() {
             let asset = format!("fuzix-emulator-{name}-{}.tar.gz", self.arch);
             install_directory(&directory, |work| {
+                if let Some(path) = self.bundled_file(&self.repo, &self.release, &asset)? {
+                    Archive::new(GzDecoder::new(fs::File::open(path)?)).unpack(work)?;
+                    return require_files(work, needed);
+                }
+                let legacy = format!("z80pack-runtime-{}.tar.gz", self.arch);
+                if name == "cpmsim" {
+                    if let Some(path) = self.bundled_file(&self.repo, &self.release, &legacy)? {
+                        Archive::new(GzDecoder::new(fs::File::open(path)?)).unpack(work)?;
+                        return require_files(work, needed);
+                    }
+                }
                 let response = match request_asset(&self.repo, &self.release, &asset) {
                     // The older release already has a standalone cpmsim package in the same format.
                     Err(ureq::Error::Status(404, _)) if name == "cpmsim" => {
-                        let legacy = format!("z80pack-runtime-{}.tar.gz", self.arch);
                         request_asset(&self.repo, &self.release, &legacy)
                             .with_context(|| format!("Could not download {asset} or {legacy}"))?
                     }
@@ -149,6 +175,7 @@ impl ToolchainManager {
 }
 
 pub(crate) fn request_asset(repo: &str, release: &str, asset: &str) -> std::result::Result<ureq::Response, ureq::Error> {
+    eprintln!("Downloading {asset}");
     asset_request(repo, release, asset).call()
 }
 
@@ -158,7 +185,6 @@ pub(crate) fn asset_request(repo: &str, release: &str, asset: &str) -> ureq::Req
     } else {
         format!("https://github.com/{repo}/releases/download/{release}/{asset}")
     };
-    eprintln!("Downloading {asset}");
     ureq::get(&url)
 }
 
@@ -187,6 +213,18 @@ pub(crate) fn install_directory(destination: &Path, install: impl FnOnce(&Path) 
         let _ = fs::remove_dir_all(work);
     }
     result
+}
+
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("Missing SDK metadata directory")?;
+    fs::create_dir_all(parent)?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let temporary = parent.join(format!(".metadata-{}-{stamp}", process::id()));
+    let result = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.with_context(|| format!("Could not cache {}", path.display()))
 }
 
 fn require_files(directory: &Path, files: &[&str]) -> Result<()> {

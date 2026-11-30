@@ -1,5 +1,5 @@
 use crate::toolchain::{
-    asset_request, install_directory, request_asset, unpack_asset, ToolchainManager, SDK_REPO,
+    asset_request, install_directory, replace_file, ToolchainManager, SDK_REPO,
 };
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
@@ -10,8 +10,8 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::Command;
+use std::time::Duration;
 use tar::Archive;
 
 const CATALOG_RELEASE: &str = "sdk-catalog-v1";
@@ -22,6 +22,8 @@ struct Catalog {
     schema: u32,
     refs: BTreeMap<String, String>,
     latest: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    manifests: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -45,11 +47,19 @@ struct Target {
 struct Availability {
     status: String,
     detail: Option<String>,
+    package: Option<Package>,
+}
+
+impl Availability {
+    fn usable(&self) -> bool {
+        matches!(self.status.as_str(), "bundled" | "local")
+    }
 }
 
 #[derive(Deserialize)]
 struct Package {
     asset: String,
+    tools: Option<Tools>,
 }
 
 #[derive(Deserialize)]
@@ -88,7 +98,7 @@ impl<'a> Registry<'a> {
             reference
         };
         let commit = self.resolve(reference, None)?;
-        let revision = self.revision(&commit)?;
+        let revision = self.revision(&commit, is_commit(reference))?;
         println!("FUZIX {commit} on {}", self.manager.host());
         for (name, target) in &revision.targets {
             let cpu = target.cpu.as_deref().unwrap_or("?");
@@ -117,27 +127,39 @@ impl<'a> Registry<'a> {
             bail!("Invalid FUZIX board {platform:?}");
         }
         let commit = self.resolve(reference, Some(platform))?;
-        let revision = self.revision(&commit)?;
+        let host = self.manager.host();
+        let revision = self.revision(&commit, false)?;
+        let cached_ready = revision
+            .targets
+            .get(platform)
+            .and_then(|target| target.hosts.get(host))
+            .is_some_and(Availability::usable);
+        let revision = if from_source || !cached_ready {
+            self.revision(&commit, true)?
+        } else {
+            revision
+        };
         let target = revision.targets.get(platform).with_context(|| {
             format!("FUZIX {commit} has no board named {platform:?}. See fuzix targets --fuzix {commit}")
         })?;
-        let host = self.manager.host();
         let release = format!("sdk-{commit}");
+        let availability = target.hosts.get(host);
         if !from_source {
-            let availability = target
-                .hosts
-                .get(host)
-                .context("The catalog has no SDK report for this host")?;
-            if !matches!(availability.status.as_str(), "bundled" | "local") {
+            let availability =
+                availability.context("The catalog has no SDK report for this host")?;
+            if !availability.usable() {
                 bail!(
                     "SDK for {platform} at FUZIX {commit} on {host}: {}. Try --from-source with a compatible toolchain",
                     availability.detail.as_deref().unwrap_or(&availability.status),
                 );
             }
         }
-        let tools = revision
-            .tools
-            .get(host)
+        let supplement = availability.and_then(|result| result.package.as_ref());
+        let tool_package = match supplement {
+            Some(package) => package.tools.as_ref(),
+            None => revision.tools.get(host),
+        };
+        let tools = tool_package
             .map(|tools| self.install(&tools.release, &tools.asset, "toolchain", None, true))
             .transpose()?;
         let directory = if from_source {
@@ -150,9 +172,8 @@ impl<'a> Registry<'a> {
             )?;
             self.prepare_source(&kit, &commit, platform, tools.as_deref())?
         } else {
-            let package = revision
-                .packages
-                .get(host)
+            let package = supplement
+                .or_else(|| revision.packages.get(host))
                 .context("The catalog has no SDK archive for this host")?;
             self.install(
                 &release,
@@ -300,9 +321,18 @@ impl<'a> Registry<'a> {
             .and_then(|commit| checked_commit(commit))
     }
 
-    fn revision(&self, commit: &str) -> Result<Revision> {
+    fn revision(&self, commit: &str, refresh: bool) -> Result<Revision> {
         let release = format!("sdk-{commit}");
-        let revision: Revision = self.metadata(&release, "manifest.json", false)?;
+        let asset = self
+            .metadata::<Catalog>(CATALOG_RELEASE, "catalog.json", refresh)
+            .ok()
+            .filter(|catalog| catalog.schema == SCHEMA)
+            .and_then(|mut catalog| catalog.manifests.remove(commit))
+            .unwrap_or_else(|| "manifest.json".to_string());
+        if !valid_name(&asset) {
+            bail!("Invalid SDK manifest name in the catalog");
+        }
+        let revision: Revision = self.metadata(&release, &asset, false)?;
         if revision.schema != SCHEMA || revision.commit != commit {
             bail!("Invalid SDK manifest for FUZIX {commit}");
         }
@@ -315,6 +345,10 @@ impl<'a> Registry<'a> {
         asset: &str,
         refresh: bool,
     ) -> Result<T> {
+        if let Some(file) = self.manager.bundled_file(&self.repo, release, asset)? {
+            return serde_json::from_reader(fs::File::open(file)?)
+                .with_context(|| format!("Invalid bundled metadata {release}/{asset}"));
+        }
         let cached = self.cache.join(release).join(asset);
         if !refresh {
             if let Ok(file) = fs::File::open(&cached) {
@@ -335,7 +369,7 @@ impl<'a> Registry<'a> {
                     .read_to_end(&mut bytes)?;
                 let decoded = serde_json::from_slice(&bytes)
                     .with_context(|| format!("Invalid {release}/{asset}"))?;
-                cache_metadata(&cached, &bytes)?;
+                replace_file(&cached, &bytes)?;
                 Ok(decoded)
             }
             Err(error) => {
@@ -383,27 +417,14 @@ impl<'a> Registry<'a> {
         };
         if !destination.is_dir() {
             install_directory(&destination, |work| {
-                let response = request_asset(&self.repo, release, asset)
-                    .with_context(|| format!("Could not download {release}/{asset}"))?;
-                unpack_asset(response, asset, work)?;
+                self.manager
+                    .unpack_package(&self.repo, release, asset, work)?;
                 validate(work)
             })?;
         }
         validate(&destination)?;
         Ok(destination)
     }
-}
-
-fn cache_metadata(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("Missing SDK metadata directory")?;
-    fs::create_dir_all(parent)?;
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let temporary = parent.join(format!(".metadata-{}-{stamp}", process::id()));
-    let result = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.with_context(|| format!("Could not cache {}", path.display()))
 }
 
 fn valid_name(name: &str) -> bool {

@@ -93,16 +93,15 @@ def make_plan(source, previous, limit, requested=None):
     # Reserve a slot for a release tag even when the branch is catching up.
     known = set(previous["processed"])
     pending_tags = list(dict.fromkeys(commit for commit in refs.values() if commit not in known))
-    branch_limit = limit - bool(pending_tags)
+    checked = set(previous.get("m68k_checked", []))
+    repair = next((commit for commit in (cursor, *refs.values()) if commit in known and commit not in checked), None)
+    if requested:
+        repair = valid_commit(git("rev-parse", "--verify", "--end-of-options", f"{requested}^{{commit}}"))
+    branch_limit = max(1, limit - bool(pending_tags) - bool(repair))
     master = pending[:branch_limit]
     commits = [commit for commit in master if commit not in known]
-    if requested:
-        commit = valid_commit(git("rev-parse", "--verify", "--end-of-options", f"{requested}^{{commit}}"))
-        if commit not in known and commit not in commits:
-            if len(commits) == limit:
-                master = master[:-1]
-                commits.pop()
-            commits.append(commit)
+    if repair and repair not in commits:
+        commits.append(repair)
     for commit in islice((commit for commit in pending_tags if commit not in commits), limit - len(commits)):
         commits.append(commit)
 
@@ -112,6 +111,11 @@ def make_plan(source, previous, limit, requested=None):
         "publish": bool(commits or master or aliases_changed),
         "master": master,
         "refs": refs,
+        "repair": [commit for commit in commits if commit in known],
+        "repair_manifests": {
+            commit: previous.get("manifests", {}).get(commit, "manifest.json")
+            for commit in commits if commit in known
+        },
     }
 
 
@@ -145,23 +149,84 @@ def create_release(repo, tag, files):
     subprocess.run([*gh, "edit", tag, "--repo", repo, "--draft=false", "--latest=false"], check=True)
 
 
-def reference_manifest(repo, commit, directory):
+def reference_manifest(repo, commit, directory, asset="manifest.json"):
     manifest = directory / commit / "manifest.json"
     if not manifest.is_file():
         manifest.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["gh", "release", "download", f"sdk-{commit}", "--repo", repo,
-                        "--pattern", "manifest.json", "--output", manifest], check=True)
+                        "--pattern", asset, "--output", manifest], check=True)
     data = json.loads(manifest.read_text())
     if data["schema"] != SCHEMA or data["commit"] != commit:
         raise ValueError(f"Invalid SDK manifest for {commit}")
     return data
 
 
-def assemble_manifest(repo, commit, reports, output):
+def host_report(directory, commit, host):
+    data = json.loads((directory / commit / f"report-{host}.json").read_text())
+    if data["commit"] != commit or data["host"] != host or data["schema"] != SCHEMA:
+        raise ValueError(f"Invalid SDK report for {commit} on {host}")
+    return data
+
+
+def report_asset(directory, commit, host, report):
+    asset = f"fuzix-sdk-{host}.tar.gz"
+    if report.get("package", {}).get("asset") != asset:
+        raise ValueError(f"Unexpected SDK asset in report for {host}")
+    return directory / commit / asset
+
+
+def publish_tools(repo, directory, host):
+    tools = directory / f"fuzix-tools-{host}.tar.gz"
+    if not tools.is_file():
+        return None
+    release = f"sdk-tools-{host}-{digest(tools)}"
+    create_release(repo, release, [tools])
+    return {"release": release, "asset": tools.name}
+
+
+def supplement_manifest(repo, commit, reports, output, existing, previous_asset):
+    manifest = reference_manifest(repo, commit, output, previous_asset)
+    release = f"sdk-{commit}"
+    assets = {asset["name"] for asset in existing["assets"]}
+    updated = False
+    for host in HOSTS:
+        directory = reports / f"sdk-{host}"
+        report = host_report(directory, commit, host)
+        ready = {}
+        for board, info in report["targets"].items():
+            availability = info["availability"]
+            old = manifest["targets"][board]["hosts"][host]
+            if old["status"] == "unavailable" and availability["status"] in ("bundled", "local"):
+                ready[board] = availability
+        if not ready:
+            continue
+        archive = report_asset(directory, commit, host, report)
+        extension = archive.with_name(f"fuzix-sdk-{host}-{digest(archive)}.tar.gz")
+        archive.rename(extension)
+        if extension.name not in assets:
+            subprocess.run(["gh", "release", "upload", release, extension, "--repo", repo], check=True)
+        package = {"asset": extension.name, "tools": publish_tools(repo, directory, host)}
+        for board, availability in ready.items():
+            manifest["targets"][board]["hosts"][host] = {**availability, "package": package}
+        updated = True
+    if updated:
+        metadata = output / commit / "manifest.json"
+        write_json(metadata, manifest)
+        extension = metadata.with_name(f"manifest-{digest(metadata)}.json")
+        if extension.name not in assets:
+            extension.write_bytes(metadata.read_bytes())
+            subprocess.run(["gh", "release", "upload", release, extension, "--repo", repo], check=True)
+        return extension.name
+    return previous_asset
+
+
+def assemble_manifest(repo, commit, reports, output, repair_asset):
     existing = release_exists(repo, f"sdk-{commit}")
     if existing and not existing["draft"]:
+        if repair_asset:
+            return supplement_manifest(repo, commit, reports, output, existing, repair_asset)
         reference_manifest(repo, commit, output)
-        return
+        return "manifest.json"
     manifest = {
         "schema": SCHEMA, "commit": commit, "targets": {}, "packages": {},
         "tools": {}, "source_asset": "fuzix-source.tar.gz",
@@ -169,9 +234,7 @@ def assemble_manifest(repo, commit, reports, output):
     files = []
     for host in HOSTS:
         host_files = reports / f"sdk-{host}"
-        report = json.loads((host_files / commit / f"report-{host}.json").read_text())
-        if report["commit"] != commit or report["host"] != host or report["schema"] != SCHEMA:
-            raise ValueError(f"Invalid SDK report for {commit} on {host}")
+        report = host_report(host_files, commit, host)
         for board, info in report["targets"].items():
             availability = info.pop("availability")
             target = manifest["targets"].setdefault(board, {**info, "hosts": {}})
@@ -179,16 +242,11 @@ def assemble_manifest(repo, commit, reports, output):
                 raise ValueError(f"Inconsistent SDK inventory for {board} at {commit}")
             target["hosts"][host] = availability
         if "package" in report:
-            asset = f"fuzix-sdk-{host}.tar.gz"
-            if report["package"]["asset"] != asset:
-                raise ValueError(f"Unexpected SDK asset in report for {host}")
-            files.append(host_files / commit / asset)
-            manifest["packages"][host] = {"asset": asset}
-        tools = host_files / f"fuzix-tools-{host}.tar.gz"
-        if tools.is_file():
-            release = f"sdk-tools-{host}-{digest(tools)}"
-            create_release(repo, release, [tools])
-            manifest["tools"][host] = {"release": release, "asset": tools.name}
+            asset = report_asset(host_files, commit, host, report)
+            files.append(asset)
+            manifest["packages"][host] = {"asset": asset.name}
+        if tools := publish_tools(repo, host_files, host):
+            manifest["tools"][host] = tools
         if host == "linux-amd64":
             files.append(host_files / commit / "fuzix-source.tar.gz")
     if any(set(target["hosts"]) != set(HOSTS) for target in manifest["targets"].values()):
@@ -197,6 +255,7 @@ def assemble_manifest(repo, commit, reports, output):
     metadata.parent.mkdir(parents=True, exist_ok=True)
     write_json(metadata, manifest)
     create_release(repo, f"sdk-{commit}", [*files, metadata])
+    return "manifest.json"
 
 
 def set_latest(catalog, manifest, overwrite):
@@ -210,11 +269,18 @@ def set_latest(catalog, manifest, overwrite):
 
 
 def publish(repo, plan, catalog, reports, work):
+    repairs = set(plan["repair"])
+    checked = set(catalog.get("m68k_checked", []))
+    manifests = catalog.setdefault("manifests", {})
     for commit in plan["build"]:
-        assemble_manifest(repo, valid_commit(commit), reports, work)
+        asset = assemble_manifest(repo, valid_commit(commit), reports, work, plan["repair_manifests"].get(commit))
+        if asset != "manifest.json":
+            manifests[commit] = asset
+        if all(host_report(reports / f"sdk-{host}", commit, host).get("m68k_compiler") for host in HOSTS):
+            checked.add(commit)
     known = set(catalog["processed"]) | set(plan["build"])
     for commit in plan["master"]:
-        manifest = reference_manifest(repo, valid_commit(commit), work)
+        manifest = reference_manifest(repo, valid_commit(commit), work, manifests.get(commit, "manifest.json"))
         set_latest(catalog, manifest, overwrite=True)
         catalog["refs"]["master"] = commit
     for tag, commit in plan["refs"].items():
@@ -222,9 +288,13 @@ def publish(repo, plan, catalog, reports, work):
             catalog["refs"][tag] = commit
     tagged = set(plan["refs"].values())
     for commit in plan["build"]:
-        if commit in tagged:
-            set_latest(catalog, reference_manifest(repo, valid_commit(commit), work), overwrite=False)
+        if commit in tagged or commit in repairs:
+            set_latest(
+                catalog, reference_manifest(repo, valid_commit(commit), work),
+                overwrite=commit == catalog["refs"].get("master"),
+            )
     catalog["processed"] = sorted(known)
+    catalog["m68k_checked"] = sorted(checked)
     output = work / "catalog.json"
     write_json(output, catalog)
     if release_exists(repo, CATALOG):

@@ -5,6 +5,7 @@ host=$1
 dest=$2
 fcc_commit=$3
 bintools_commit=$4
+m68k_prefix=${5:-}
 workspace=$(mktemp -d /tmp/fuzix-tools.XXXXXXXX)
 trap 'rm -rf -- "$workspace"' EXIT
 mkdir -p "$dest/toolchain"
@@ -89,4 +90,8 @@ if (( result != 0 )); then
     rm -rf -- "$dest/toolchain/bin" "$dest/toolchain/lib"
 fi
 copy_legacy_tools ""
-copy_legacy_tools "-m68k"
+if [[ -n $m68k_prefix && -x "$m68k_prefix/bin/m68k-elf-gcc" ]]; then
+    cp -a "$m68k_prefix" "$dest/toolchain/m68k"
+else
+    copy_legacy_tools "-m68k"
+fi

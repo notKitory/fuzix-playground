@@ -281,7 +281,7 @@ def validate_program(program, info, compiler):
         raise Unavailable("The Motorola linker did not produce a FUZIX executable")
 
 
-def package(source, commit, host, tools, output, make, board=None):
+def package(source, commit, host, tools, output, make, board=None, retry_from=None):
     version = {"schema": SCHEMA, "commit": commit, "host": host, "targets": inventory(source)}
     if not version["targets"]:
         raise ValueError("No FUZIX platform directories found")
@@ -291,6 +291,19 @@ def package(source, commit, host, tools, output, make, board=None):
         version["targets"] = {board: version["targets"][board]}
     env = environment(tools)
     output.mkdir(parents=True, exist_ok=True)
+    version["m68k_compiler"] = bool(tools and (tools / "toolchain/m68k/bin/m68k-elf-gcc").is_file())
+    if retry_from:
+        previous = json.loads(retry_from.read_text())
+        if previous["commit"] != commit:
+            raise ValueError("Retry manifest has a different FUZIX commit")
+        version["targets"] = {
+            name: info for name, info in version["targets"].items()
+            if previous["targets"].get(name, {}).get("hosts", {}).get(host, {}).get("status")
+            not in ("bundled", "local")
+        }
+    if not version["targets"]:
+        write_json(output / f"report-{host}.json", version)
+        return
     build_host_helpers(source, env, make)
 
     with tempfile.TemporaryDirectory(prefix="fuzix-sdk-", dir="/tmp") as temporary:
@@ -397,6 +410,7 @@ def main():
     parser.add_argument("--make", default=shutil.which("gmake") or "make")
     parser.add_argument("--board")
     parser.add_argument("--copy-source", action="store_true")
+    parser.add_argument("--retry-from", type=Path)
     args = parser.parse_args()
     if not args.commit:
         json.dump(inventory(args.source.resolve()), sys.stdout, indent=2, sort_keys=True)
@@ -408,9 +422,9 @@ def main():
         with tempfile.TemporaryDirectory(prefix="fuzix-source-", dir="/tmp") as temporary:
             source = Path(temporary) / "source"
             shutil.copytree(args.source.resolve(), source, symlinks=True)
-            package(source, args.commit, args.host, args.tools, args.output.resolve(), args.make, args.board)
+            package(source, args.commit, args.host, args.tools, args.output.resolve(), args.make, args.board, args.retry_from)
     else:
-        package(args.source.resolve(), args.commit, args.host, args.tools, args.output.resolve(), args.make, args.board)
+        package(args.source.resolve(), args.commit, args.host, args.tools, args.output.resolve(), args.make, args.board, args.retry_from)
 
 
 if __name__ == "__main__":

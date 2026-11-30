@@ -10,9 +10,9 @@ The CLI is available for macOS Apple Silicon and Linux x86-64/ARM64. The standar
 
 ## 📦 Installation
 
-Download `fuzix-cli-<platform>.tar.gz` and unpack the `fuzix` binary into a directory on `PATH`. The installed CLI needs no Docker, Rust, or host C compiler. [GitHub Releases](https://github.com/notKitory/fuzix-sh/releases/tag/prebuilt-latest)
+Download `fuzix-full-<host>-<digest>.tar.gz`, extract it into a directory and run the included `./fuzix`. The archive includes the available SDK revisions, bundled compilers, source kits, emulators and disk images. Keep the extracted files beside the executable for offline use. [Full packages](https://github.com/notKitory/fuzix-sh/releases/tag/sdk-full-v1)
 
-The CLI downloads SDK packages on demand from the `prebuilt-latest` release and caches them under `~/.fuzix/sdk-packages`. `fuzix-sdk-<platform>.tar.gz` supplies FCC, GNU Make and the disk tools. `fuzix-sdk-m68k-<platform>.tar.gz` supplies GCC, binutils and the FUZIX libraries for Motorola 68k. The selected emulator is downloaded separately on first launch. Commands can run offline once the required packages are cached.
+If you install just the CLI, the first command that needs the SDK downloads the same full archive for your host and stores it under `~/.fuzix/full-sdk`. The CLI reuses the cache offline and checks the package index for updates. [Standalone CLI](https://github.com/notKitory/fuzix-sh/releases/tag/prebuilt-latest)
 
 ### From source
 
@@ -76,7 +76,7 @@ Set `platform = "z80pack"` and `fuzix = "v0.4"` under `[target]` to save this se
 
 `bundled` means a prebuilt compiler is included, `local` means a compatible compiler must be on `PATH`, and `unavailable` includes the build failure or missing upstream recipe. Use `--from-source` to prepare the SDK on your machine with Python 3.10+, Bash, GNU Make, a host C compiler and the required cross-tools. Set `FUZIX_TOOLCHAIN_BIN` to use a specific tools directory.
 
-The workflow indexes every upstream tag and builds once per commit when tags share a SHA. After the initial `master` snapshot, it updates the SDK for commits that change platform code, headers, runtimes or build rules. Each indexed revision gets a source SDK and a build result for each board and host. The catalog becomes available after the first successful publication. `FUZIX_SDK_REPO=owner/repo` selects the registry of a fork. Versioned SDKs compile applications. `fuzix test` uses the legacy fixed emulator images. [Versioned SDK workflow](.github/workflows/versioned-sdk.yml)
+The workflow indexes every upstream tag and builds once per commit when tags share a SHA. After the initial `master` snapshot, it updates the SDK for commits that change platform code, headers, runtimes or build rules. It records availability for each board and host and includes the published revisions in each host's complete package. `FUZIX_SDK_REPO=owner/repo` selects the registry of a fork. Versioned SDKs compile applications. `fuzix test` uses the fixed emulator images. [SDK and package workflow](.github/workflows/prebuilt.yml)
 
 ---
 

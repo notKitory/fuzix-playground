@@ -1,15 +1,253 @@
-name: Build CLI, SDK and emulator packages
+name: Publish FUZIX SDKs and complete packages
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/prebuilt.yml'
+      - 'scripts/**'
+      - 'src/**'
+      - 'Cargo.toml'
   workflow_dispatch:
+    inputs:
+      revision:
+        description: Optional FUZIX tag or commit to build again
+        type: string
   schedule:
+    - cron: "29 * * * *"
     - cron: "17 3 * * 1"
 
 permissions:
   contents: read
 
+concurrency:
+  group: fuzix-versioned-sdk-v1
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_FUZIX: https://codeberg.org/EtchedPixels/FUZIX.git
+
 jobs:
-  sdk:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      bundle: ${{ steps.plan.outputs.bundle }}
+      legacy: ${{ steps.plan.outputs.legacy }}
+      publish: ${{ steps.plan.outputs.publish }}
+      fcc: ${{ steps.plan.outputs.fcc }}
+      bintools: ${{ steps.plan.outputs.bintools }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Find tags and commits that change SDK inputs
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONDONTWRITEBYTECODE: 1
+          REQUESTED_REVISION: ${{ inputs.revision }}
+          REFRESH_LEGACY: ${{ github.event_name == 'push' || github.event.schedule == '17 3 * * 1' || (github.event_name == 'workflow_dispatch' && inputs.revision == '') }}
+        run: |
+          git clone --filter=blob:none --no-checkout "$UPSTREAM_FUZIX" "$RUNNER_TEMP/upstream"
+          git -C "$RUNNER_TEMP/upstream" fetch --tags --filter=blob:none origin
+          python3 scripts/sdk/registry.py plan "$RUNNER_TEMP/upstream" "$GITHUB_REPOSITORY" plan.json \
+              --revision "$REQUESTED_REVISION"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("plan.json") as file:
+              plan = json.load(file)
+          print("build=" + str(bool(plan["build"])).lower())
+          print("publish=" + str(plan["publish"]).lower())
+          PY
+          bundle=$(python3 scripts/sdk/bundle.py stale "$GITHUB_REPOSITORY")
+          if [ "$REFRESH_LEGACY" != true ]; then
+            cli_count=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/prebuilt-latest" \
+              --jq '[.assets[].name | select(startswith("bundle-cli-") and endswith(".json"))] | length') || cli_count=0
+            if [ "$cli_count" != 3 ]; then
+              REFRESH_LEGACY=true
+            fi
+          fi
+          printf 'legacy=%s\nbundle=%s\n' "$REFRESH_LEGACY" "$bundle" >> "$GITHUB_OUTPUT"
+          if python3 -c 'import json,sys; sys.exit(not json.load(open("plan.json"))["build"])'; then
+            for project in Fuzix-Compiler-Kit Fuzix-Bintools; do
+              reference=$(git ls-remote --exit-code "https://codeberg.org/EtchedPixels/$project.git" HEAD)
+              commit=$(printf '%s\n' "$reference" | cut -f1)
+              case "$project" in
+                Fuzix-Compiler-Kit) printf 'fcc=%s\n' "$commit" >> "$GITHUB_OUTPUT" ;;
+                Fuzix-Bintools) printf 'bintools=%s\n' "$commit" >> "$GITHUB_OUTPUT" ;;
+              esac
+            done
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.publish == 'true'
+        with:
+          name: sdk-plan
+          path: plan.json
+          if-no-files-found: error
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    name: Build SDKs on ${{ matrix.host }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { host: linux-amd64, runner: ubuntu-24.04 }
+          - { host: linux-arm64, runner: ubuntu-24.04-arm }
+          - { host: darwin-arm64, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 105
+    env:
+      SDK_HOST: ${{ matrix.host }}
+      FCC_COMMIT: ${{ needs.plan.outputs.fcc }}
+      BINTOOLS_COMMIT: ${{ needs.plan.outputs.bintools }}
+      PYTHONDONTWRITEBYTECODE: 1
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-plan
+
+      - name: Install build tools on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            byacc bison build-essential flex gputils libbsd-dev libmd-dev make perl pkg-config texinfo
+          for package in cc65 sdcc gcc-arm-none-eabi gcc-riscv64-unknown-elf gcc-xtensa-lx106; do
+            if ! sudo apt-get install -y --no-install-recommends "$package"; then
+              echo "::warning::Optional cross-compiler package unavailable: $package"
+            fi
+          done
+          mkdir -p "$RUNNER_TEMP/cross-bin"
+          for tool in /usr/bin/riscv64-unknown-elf-*; do
+            if [ -x "$tool" ]; then
+              name=${tool##*/riscv64-unknown-elf-}
+              ln -s "$tool" "$RUNNER_TEMP/cross-bin/riscv-unknown-elf-$name"
+            fi
+          done
+          echo "$RUNNER_TEMP/cross-bin" >> "$GITHUB_PATH"
+
+      - name: Install build tools on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install byacc bison flex gputils make pkg-config binutils
+          for package in cc65 sdcc arm-none-eabi-gcc; do
+            if ! brew install "$package"; then
+              echo "::warning::Optional cross-compiler package unavailable: $package"
+            fi
+          done
+          for directory in make/libexec/gnubin bison/bin flex/bin; do
+            echo "$(brew --prefix)/opt/$directory" >> "$GITHUB_PATH"
+          done
+          mkdir -p "$RUNNER_TEMP/cross-bin"
+          ln -s "$(brew --prefix binutils)/bin/gar" "$RUNNER_TEMP/cross-bin/ar"
+          echo "$RUNNER_TEMP/cross-bin" >> "$GITHUB_PATH"
+
+      - name: Cache the Motorola cross-compiler
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/m68k
+          key: m68k-elf-${{ matrix.host }}-${{ hashFiles('scripts/sdk/build-m68k') }}
+
+      - name: Build the Motorola cross-compiler when missing
+        continue-on-error: true
+        run: |
+          compiler="$RUNNER_TEMP/m68k/bin/m68k-elf-gcc"
+          if [[ -x "$compiler" && -f "$("$compiler" -print-libgcc-file-name)" ]]; then
+            exit 0
+          fi
+          if ! scripts/sdk/build-m68k "$RUNNER_TEMP/m68k"; then
+            rm -rf -- "$RUNNER_TEMP/m68k"
+            exit 1
+          fi
+
+      - name: Prepare the reusable compiler bundle
+        run: |
+          sudo mkdir -p /opt/fcc/bin
+          sudo chown -R "$(id -un)" /opt/fcc
+          scripts/sdk/toolchains "$SDK_HOST" "$RUNNER_TEMP/tools" "$FCC_COMMIT" "$BINTOOLS_COMMIT" "$RUNNER_TEMP/m68k"
+          python3 scripts/sdk/registry.py tools "$RUNNER_TEMP/tools" "$SDK_HOST" dist
+
+      - name: Read reports for revisions being retried
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/repairs"
+          while IFS=' ' read -r commit asset; do
+            gh release download "sdk-$commit" --repo "$GITHUB_REPOSITORY" --pattern "$asset" \
+                --output "$RUNNER_TEMP/repairs/$commit.json"
+          done < <(python3 -c 'import json; [print(sha, asset) for sha, asset in json.load(open("plan.json"))["repair_manifests"].items()]')
+
+      - name: Package upstream runtimes and check the existing example
+        run: |
+          git init --quiet "$RUNNER_TEMP/upstream"
+          while IFS= read -r commit; do
+            if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Invalid commit in plan" >&2
+              exit 1
+            fi
+            git -C "$RUNNER_TEMP/upstream" fetch --depth=1 "$UPSTREAM_FUZIX" "$commit"
+            git -C "$RUNNER_TEMP/upstream" archive --format=tar "$commit" > "$RUNNER_TEMP/fuzix-source.tar"
+            mkdir -p "$RUNNER_TEMP/source-$commit" "dist/$commit"
+            tar -xf "$RUNNER_TEMP/fuzix-source.tar" -C "$RUNNER_TEMP/source-$commit"
+            package_options=()
+            retry_manifest="$RUNNER_TEMP/repairs/$commit.json"
+            if [ -f "$retry_manifest" ]; then
+              package_options=(--retry-from "$retry_manifest")
+            elif [ "$SDK_HOST" = linux-amd64 ]; then
+              kit="$RUNNER_TEMP/kit-$commit"
+              mkdir -p "$kit/source" "$kit/support/scripts/sdk"
+              tar -xf "$RUNNER_TEMP/fuzix-source.tar" -C "$kit/source"
+              cp scripts/sdk/{package.py,recipe.mk,fuzix-cc} "$kit/support/scripts/sdk/"
+              cp hello.c "$kit/support/"
+              printf '%s\n' "$commit" > "$kit/commit"
+              tar -C "$kit" -cf - commit source support | gzip -n > "dist/$commit/fuzix-source.tar.gz"
+            fi
+            python3 scripts/sdk/package.py "$RUNNER_TEMP/source-$commit" --commit "$commit" \
+                --host "$SDK_HOST" --tools "$RUNNER_TEMP/tools" --output "dist/$commit" "${package_options[@]}"
+          done < <(python3 -c 'import json; print(*json.load(open("plan.json"))["build"], sep="\n")')
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk-${{ matrix.host }}
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, build]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.publish == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-plan
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build == 'true'
+        with:
+          pattern: sdk-*-*
+          path: reports
+      - name: Publish SDKs before advancing the catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONDONTWRITEBYTECODE: 1
+        run: python3 scripts/sdk/registry.py publish "$GITHUB_REPOSITORY" plan.json reports
+
+  legacy_sdk:
+    needs: plan
+    if: needs.plan.outputs.legacy == 'true'
     name: CLI and SDK (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -139,40 +377,16 @@ jobs:
           tar -C "$sdk" -czf "dev-dist/fuzix-sdk-$arch.tar.gz" platform toolchain fuzix
 
       - name: Build and package Motorola 68k SDK
+        continue-on-error: true
         run: |
           set -eux
           root="$PWD/work"
           sdk="$root/sdk-m68k"
           fuzix="$root/src/FUZIX-m68k"
           arch="${{ matrix.arch }}"
-          jobs=$(getconf _NPROCESSORS_ONLN)
-          binutils=binutils-2.47
-          gcc=gcc-16.2.0
-
-          mkdir -p "$root/src" "$root/build-binutils" "$root/build-gcc" "$fuzix" "$sdk"
-          cd "$root/src"
-          curl -fL --retry 3 -O "https://ftp.gnu.org/gnu/binutils/$binutils.tar.bz2"
-          curl -fL --retry 3 -O "https://ftp.gnu.org/gnu/gcc/$gcc/$gcc.tar.xz"
-          printf '%s  %s\n' 3068128c75cda9f898ccb4211d360246e8e195ffcc9dfb655b23ae23a54800e8 "$binutils.tar.bz2" \
-            e6738e29597f733270731aa90600f37ffdc045079dfc27ec7e8192cc81085c3e "$gcc.tar.xz" | shasum -a 256 -c
-          tar -xf "$binutils.tar.bz2"
-          tar -xf "$gcc.tar.xz"
-          (cd "$gcc" && ./contrib/download_prerequisites --no-isl)
-
-          cd "$root/build-binutils"
-          CFLAGS=-O2 CXXFLAGS=-O2 "$root/src/$binutils/configure" --target=m68k-elf --prefix="$sdk" \
-            --disable-nls --disable-werror --disable-shared --disable-gprofng --without-zstd
-          make -j "$jobs" MAKEINFO=true all-binutils all-gas all-ld
-          make MAKEINFO=true install-binutils install-gas install-ld
+          mkdir -p "$fuzix"
+          scripts/sdk/build-m68k "$sdk"
           export PATH="$sdk/bin:$PATH"
-
-          cd "$root/build-gcc"
-          CFLAGS=-O2 CXXFLAGS=-O2 "$root/src/$gcc/configure" --target=m68k-elf --prefix="$sdk" \
-            --with-cpu=68000 --without-headers --enable-languages=c --disable-bootstrap \
-            --disable-multilib --disable-threads --disable-shared --disable-nls --disable-lto --disable-werror \
-            --disable-libssp --disable-libatomic --disable-libgomp --disable-libquadmath --without-zstd
-          make -j "$jobs" MAKEINFO=true all-gcc all-target-libgcc
-          make MAKEINFO=true install-gcc install-target-libgcc
 
           git -C "$root/src/FUZIX" archive HEAD | tar -x -C "$fuzix"
           make -C "$fuzix/Standalone" elf2aout
@@ -195,6 +409,7 @@ jobs:
           cargo build --release
           mkdir -p dist
           tar -C target/release -czf "dist/fuzix-cli-$arch.tar.gz" fuzix
+          printf '{"schema":1,"commit":"%s"}\n' "$GITHUB_SHA" > "dist/bundle-cli-$arch.json"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -205,10 +420,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-cli-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          path: dist
           if-no-files-found: error
 
   emulators:
+    needs: plan
+    if: needs.plan.outputs.legacy == 'true'
     name: Emulators (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -288,10 +505,10 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  release:
+  legacy_release:
     name: Publish CLI, SDK and emulator packages
     runs-on: ubuntu-24.04
-    needs: [sdk, emulators]
+    needs: [legacy_sdk, emulators]
     permissions:
       contents: write
     steps:
@@ -307,5 +524,57 @@ jobs:
           name: Latest CLI, SDK and emulator packages
           make_latest: true
           overwrite_files: true
-          files: dist/*.tar.gz
+          files: |
+            dist/*.tar.gz
+            dist/bundle-cli-*.json
           fail_on_unmatched_files: true
+
+  bundle:
+    needs: [plan, publish, legacy_release]
+    if: |
+      always() && needs.plan.result == 'success' &&
+      (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      (needs.plan.outputs.legacy != 'true' || needs.legacy_release.result == 'success') &&
+      (needs.plan.outputs.bundle == 'true' || needs.publish.result == 'success' || needs.legacy_release.result == 'success')
+    name: Assemble full package for ${{ matrix.host }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [linux-amd64, linux-arm64, darwin-arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Bundle all SDK releases and emulator images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_HOST: ${{ matrix.host }}
+          PYTHONDONTWRITEBYTECODE: 1
+        run: python3 scripts/sdk/bundle.py prepare "$GITHUB_REPOSITORY" "$SDK_HOST" full
+      - uses: actions/upload-artifact@v4
+        with:
+          name: full-${{ matrix.host }}
+          path: full
+          compression-level: 0
+          if-no-files-found: error
+
+  bundle_release:
+    needs: bundle
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: full-*
+          path: reports
+      - name: Publish the complete download for each host
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONDONTWRITEBYTECODE: 1
+        run: python3 scripts/sdk/bundle.py publish "$GITHUB_REPOSITORY" reports
