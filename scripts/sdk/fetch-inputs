@@ -1,0 +1,44 @@
+#!/bin/bash
+set -euo pipefail
+
+upstream=$1
+plan=$2
+legacy=$3
+output=$4
+sdk_scripts=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir -p "$output"
+output=$(CDPATH= cd -- "$output" && pwd)
+
+if [ "$legacy" = true ]; then
+    git -C "$upstream" rev-parse --verify 'refs/tags/v0.4^{commit}' > "$output/legacy-fuzix.commit"
+fi
+python3 - "$plan" "$output/legacy-fuzix.commit" <<'PY' > "$scratch/commits"
+import json
+from pathlib import Path
+import sys
+
+plan = json.loads(Path(sys.argv[1]).read_text())
+commits = list(plan["build"])
+legacy = Path(sys.argv[2])
+if legacy.is_file():
+    commits.append(legacy.read_text().strip())
+for commit in dict.fromkeys(commits):
+    print(commit)
+PY
+while IFS= read -r commit; do
+    if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "Invalid FUZIX commit in the plan" >&2
+        exit 1
+    fi
+    "$sdk_scripts/retry" git -C "$upstream" archive --format=tar.gz -o "$output/fuzix-$commit.tar.gz" "$commit"
+done < "$scratch/commits"
+
+for project in Fuzix-Compiler-Kit Fuzix-Bintools; do
+    repo="$scratch/$project"
+    git init --quiet "$repo"
+    "$sdk_scripts/retry" git -C "$repo" fetch --no-tags --depth=1 "https://codeberg.org/EtchedPixels/$project.git" HEAD
+    git -C "$repo" rev-parse --verify FETCH_HEAD > "$output/$project.commit"
+    git -C "$repo" archive --format=tar.gz -o "$output/$project.tar.gz" FETCH_HEAD
+done

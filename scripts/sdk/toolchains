@@ -3,25 +3,21 @@ set -euo pipefail
 
 host=$1
 dest=$2
-fcc_commit=$3
-bintools_commit=$4
-m68k_prefix=${5:-}
+inputs=$(CDPATH= cd -- "$3" && pwd)
+m68k_prefix=${4:-}
+fcc_commit=$(cat "$inputs/Fuzix-Compiler-Kit.commit")
+bintools_commit=$(cat "$inputs/Fuzix-Bintools.commit")
 workspace=$(mktemp -d /tmp/fuzix-tools.XXXXXXXX)
 trap 'rm -rf -- "$workspace"' EXIT
 mkdir -p "$dest/toolchain"
 printf '%s\n' "$host" > "$dest/platform"
 
-checkout() {
-    git init -q "$2"
-    git -C "$2" fetch -q --depth=1 "$1" "$3"
-    git -C "$2" checkout -q --detach FETCH_HEAD
-}
-
 build_fcc() (
     set -e
     prefix=/opt/fcc
-    checkout https://codeberg.org/EtchedPixels/Fuzix-Bintools.git "$workspace/binutils" "$bintools_commit"
-    checkout https://codeberg.org/EtchedPixels/Fuzix-Compiler-Kit.git "$workspace/fcc" "$fcc_commit"
+    mkdir -p "$workspace/binutils" "$workspace/fcc"
+    tar -xzf "$inputs/Fuzix-Bintools.tar.gz" -C "$workspace/binutils"
+    tar -xzf "$inputs/Fuzix-Compiler-Kit.tar.gz" -C "$workspace/fcc"
     export PATH="$prefix/bin:$PATH"
     make -C "$workspace/binutils" install
     if [[ $(uname -s) == Darwin ]]; then
@@ -80,8 +76,8 @@ copy_legacy_tools() {
 # An unavailable FCC build must not suppress reports for independent SDKs.
 set +e
 # Run the build in a fresh shell so errexit stays effective inside the build.
-export -f build_fcc checkout
-export workspace dest fcc_commit bintools_commit
+export -f build_fcc
+export workspace dest inputs fcc_commit bintools_commit
 bash -e -c 'build_fcc' "$0"
 result=$?
 set -e

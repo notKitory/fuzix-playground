@@ -35,8 +35,6 @@ jobs:
       bundle: ${{ steps.plan.outputs.bundle }}
       legacy: ${{ steps.plan.outputs.legacy }}
       publish: ${{ steps.plan.outputs.publish }}
-      fcc: ${{ steps.plan.outputs.fcc }}
-      bintools: ${{ steps.plan.outputs.bintools }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,9 +48,14 @@ jobs:
           REQUESTED_REVISION: ${{ inputs.revision }}
           REFRESH_LEGACY: ${{ github.event_name == 'push' || github.event.schedule == '17 3 * * 1' || (github.event_name == 'workflow_dispatch' && inputs.revision == '') }}
         run: |
-          git clone --filter=blob:none --no-checkout "$UPSTREAM_FUZIX" "$RUNNER_TEMP/upstream"
-          git -C "$RUNNER_TEMP/upstream" fetch --tags --filter=blob:none origin
-          python3 scripts/sdk/registry.py plan "$RUNNER_TEMP/upstream" "$GITHUB_REPOSITORY" plan.json \
+          upstream="$RUNNER_TEMP/upstream"
+          git init --quiet "$upstream"
+          git -C "$upstream" remote add origin "$UPSTREAM_FUZIX"
+          git -C "$upstream" config remote.origin.promisor true
+          git -C "$upstream" config remote.origin.partialclonefilter blob:none
+          scripts/sdk/retry git -C "$upstream" fetch --filter=blob:none --tags origin \
+            refs/heads/master:refs/remotes/origin/master
+          scripts/sdk/retry python3 scripts/sdk/registry.py plan "$upstream" "$GITHUB_REPOSITORY" plan.json \
               --revision "$REQUESTED_REVISION"
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
@@ -61,7 +64,7 @@ jobs:
           print("build=" + str(bool(plan["build"])).lower())
           print("publish=" + str(plan["publish"]).lower())
           PY
-          bundle=$(python3 scripts/sdk/bundle.py stale "$GITHUB_REPOSITORY")
+          bundle=$(scripts/sdk/retry python3 scripts/sdk/bundle.py stale "$GITHUB_REPOSITORY")
           if [ "$REFRESH_LEGACY" != true ]; then
             cli_count=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/prebuilt-latest" \
               --jq '[.assets[].name | select(startswith("bundle-cli-") and endswith(".json"))] | length') || cli_count=0
@@ -70,16 +73,20 @@ jobs:
             fi
           fi
           printf 'legacy=%s\nbundle=%s\n' "$REFRESH_LEGACY" "$bundle" >> "$GITHUB_OUTPUT"
-          if python3 -c 'import json,sys; sys.exit(not json.load(open("plan.json"))["build"])'; then
-            for project in Fuzix-Compiler-Kit Fuzix-Bintools; do
-              reference=$(git ls-remote --exit-code "https://codeberg.org/EtchedPixels/$project.git" HEAD)
-              commit=$(printf '%s\n' "$reference" | cut -f1)
-              case "$project" in
-                Fuzix-Compiler-Kit) printf 'fcc=%s\n' "$commit" >> "$GITHUB_OUTPUT" ;;
-                Fuzix-Bintools) printf 'bintools=%s\n' "$commit" >> "$GITHUB_OUTPUT" ;;
-              esac
-            done
-          fi
+
+      - name: Fetch upstream sources once for all SDK jobs
+        if: steps.plan.outputs.build == 'true' || steps.plan.outputs.legacy == 'true'
+        env:
+          BUILD_LEGACY: ${{ steps.plan.outputs.legacy }}
+        run: scripts/sdk/fetch-inputs "$RUNNER_TEMP/upstream" plan.json "$BUILD_LEGACY" upstream-inputs
+
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.build == 'true' || steps.plan.outputs.legacy == 'true'
+        with:
+          name: sdk-inputs
+          path: upstream-inputs
+          compression-level: 0
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         if: steps.plan.outputs.publish == 'true'
@@ -103,8 +110,6 @@ jobs:
     timeout-minutes: 105
     env:
       SDK_HOST: ${{ matrix.host }}
-      FCC_COMMIT: ${{ needs.plan.outputs.fcc }}
-      BINTOOLS_COMMIT: ${{ needs.plan.outputs.bintools }}
       PYTHONDONTWRITEBYTECODE: 1
 
     steps:
@@ -114,6 +119,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: sdk-plan
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-inputs
+          path: upstream-inputs
 
       - name: Install build tools on Linux
         if: runner.os == 'Linux'
@@ -152,12 +161,14 @@ jobs:
           echo "$RUNNER_TEMP/cross-bin" >> "$GITHUB_PATH"
 
       - name: Cache the Motorola cross-compiler
-        uses: actions/cache@v4
+        id: m68k-cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/m68k
           key: m68k-elf-${{ matrix.host }}-${{ hashFiles('scripts/sdk/build-m68k') }}
 
       - name: Build the Motorola cross-compiler when missing
+        id: m68k-build
         continue-on-error: true
         run: |
           compiler="$RUNNER_TEMP/m68k/bin/m68k-elf-gcc"
@@ -169,11 +180,18 @@ jobs:
             exit 1
           fi
 
+      - name: Save the working Motorola cross-compiler
+        if: steps.m68k-cache.outputs.cache-hit != 'true' && steps.m68k-build.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/m68k
+          key: ${{ steps.m68k-cache.outputs.cache-primary-key }}
+
       - name: Prepare the reusable compiler bundle
         run: |
           sudo mkdir -p /opt/fcc/bin
           sudo chown -R "$(id -un)" /opt/fcc
-          scripts/sdk/toolchains "$SDK_HOST" "$RUNNER_TEMP/tools" "$FCC_COMMIT" "$BINTOOLS_COMMIT" "$RUNNER_TEMP/m68k"
+          scripts/sdk/toolchains "$SDK_HOST" "$RUNNER_TEMP/tools" "$GITHUB_WORKSPACE/upstream-inputs" "$RUNNER_TEMP/m68k"
           python3 scripts/sdk/registry.py tools "$RUNNER_TEMP/tools" "$SDK_HOST" dist
 
       - name: Read reports for revisions being retried
@@ -182,22 +200,20 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/repairs"
           while IFS=' ' read -r commit asset; do
-            gh release download "sdk-$commit" --repo "$GITHUB_REPOSITORY" --pattern "$asset" \
-                --output "$RUNNER_TEMP/repairs/$commit.json"
+            scripts/sdk/retry gh release download "sdk-$commit" --repo "$GITHUB_REPOSITORY" --pattern "$asset" \
+                --clobber --output "$RUNNER_TEMP/repairs/$commit.json"
           done < <(python3 -c 'import json; [print(sha, asset) for sha, asset in json.load(open("plan.json"))["repair_manifests"].items()]')
 
       - name: Package upstream runtimes and check the existing example
         run: |
-          git init --quiet "$RUNNER_TEMP/upstream"
           while IFS= read -r commit; do
             if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
               echo "Invalid commit in plan" >&2
               exit 1
             fi
-            git -C "$RUNNER_TEMP/upstream" fetch --depth=1 "$UPSTREAM_FUZIX" "$commit"
-            git -C "$RUNNER_TEMP/upstream" archive --format=tar "$commit" > "$RUNNER_TEMP/fuzix-source.tar"
+            snapshot="$GITHUB_WORKSPACE/upstream-inputs/fuzix-$commit.tar.gz"
             mkdir -p "$RUNNER_TEMP/source-$commit" "dist/$commit"
-            tar -xf "$RUNNER_TEMP/fuzix-source.tar" -C "$RUNNER_TEMP/source-$commit"
+            tar -xzf "$snapshot" -C "$RUNNER_TEMP/source-$commit"
             package_options=()
             retry_manifest="$RUNNER_TEMP/repairs/$commit.json"
             if [ -f "$retry_manifest" ]; then
@@ -205,7 +221,7 @@ jobs:
             elif [ "$SDK_HOST" = linux-amd64 ]; then
               kit="$RUNNER_TEMP/kit-$commit"
               mkdir -p "$kit/source" "$kit/support/scripts/sdk"
-              tar -xf "$RUNNER_TEMP/fuzix-source.tar" -C "$kit/source"
+              tar -xzf "$snapshot" -C "$kit/source"
               cp scripts/sdk/{package.py,recipe.mk,fuzix-cc} "$kit/support/scripts/sdk/"
               cp hello.c "$kit/support/"
               printf '%s\n' "$commit" > "$kit/commit"
@@ -259,15 +275,15 @@ jobs:
           - { arch: darwin-arm64, runner: macos-latest }
 
     env:
-      FUZIX_REF: v0.4
-      FUZIX_REPO: https://codeberg.org/EtchedPixels/FUZIX.git
-      FUZIX_BINTOOLS_REPO: https://codeberg.org/EtchedPixels/Fuzix-Bintools.git
-      FUZIX_FCC_REPO: https://codeberg.org/EtchedPixels/Fuzix-Compiler-Kit.git
       FUZIX_IMAGE_BASE: https://fuzix.org/downloads/0.4/z80pack
 
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-inputs
+          path: upstream-inputs
 
       - name: Install SDK build dependencies (Linux)
         if: runner.os == 'Linux'
@@ -298,11 +314,12 @@ jobs:
         run: |
           set -eux
           root="$PWD/work"
-          mkdir -p "$root/src"
-          git clone --depth 1 "$FUZIX_BINTOOLS_REPO" "$root/src/Fuzix-Bintools"
+          inputs="$GITHUB_WORKSPACE/upstream-inputs"
+          mkdir -p "$root/src/Fuzix-Bintools" "$root/src/Fuzix-Compiler-Kit" "$root/src/FUZIX"
+          tar -xzf "$inputs/Fuzix-Bintools.tar.gz" -C "$root/src/Fuzix-Bintools"
           make -C "$root/src/Fuzix-Bintools" install
 
-          git clone --depth 1 "$FUZIX_FCC_REPO" "$root/src/Fuzix-Compiler-Kit"
+          tar -xzf "$inputs/Fuzix-Compiler-Kit.tar.gz" -C "$root/src/Fuzix-Compiler-Kit"
           if [ "$(uname -s)" = "Darwin" ]; then
             find "$root/src/Fuzix-Compiler-Kit" -name Makefile -exec sed -i.bak 's/-lbsd//g' {} +
             # Use a Mach-O archive for the host emulator. GNU ar is needed for FUZIX target libraries.
@@ -318,9 +335,8 @@ jobs:
           cc -O2 -include "$GITHUB_WORKSPACE/scripts/fcc-paths.h" \
             "$root/src/Fuzix-Compiler-Kit/cc.c" -o /opt/fcc/bin/fcc-relocatable
 
-          if ! git clone --depth 1 --branch "$FUZIX_REF" "$FUZIX_REPO" "$root/src/FUZIX"; then
-            git clone --depth 1 --branch "${FUZIX_REF#v}" "$FUZIX_REPO" "$root/src/FUZIX"
-          fi
+          commit=$(cat "$inputs/legacy-fuzix.commit")
+          tar -xzf "$inputs/fuzix-$commit.tar.gz" -C "$root/src/FUZIX"
           make -C "$root/src/FUZIX/Standalone" ucp
           make -C "$root/src/FUZIX/Library" tools/binman85 tools/liberror tools/syscall_8080
           make -C "$root/src/FUZIX/Library/libs" -f Makefile.8080
@@ -388,7 +404,9 @@ jobs:
           scripts/sdk/build-m68k "$sdk"
           export PATH="$sdk/bin:$PATH"
 
-          git -C "$root/src/FUZIX" archive HEAD | tar -x -C "$fuzix"
+          inputs="$GITHUB_WORKSPACE/upstream-inputs"
+          commit=$(cat "$inputs/legacy-fuzix.commit")
+          tar -xzf "$inputs/fuzix-$commit.tar.gz" -C "$fuzix"
           make -C "$fuzix/Standalone" elf2aout
           make -C "$fuzix/Library" tools/syscall_68000 tools/liberror
           make -C "$fuzix/Library/libs" -f Makefile.68000 CC='m68k-elf-gcc -std=gnu11'
@@ -437,6 +455,10 @@ jobs:
           - { arch: darwin-arm64, runner: macos-latest }
 
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Install emulator build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -454,7 +476,7 @@ jobs:
       - name: Build z80pack, Virtual68 and EmulatorKit
         run: |
           set -eux
-          git clone --depth 1 https://github.com/udo-munk/z80pack.git z80pack
+          scripts/sdk/retry git clone --depth 1 https://github.com/udo-munk/z80pack.git z80pack
           if [ -d z80pack/cpmsim/srcsim ]; then
             (
               cd z80pack/cpmsim/srcsim
@@ -466,9 +488,9 @@ jobs:
           fi
           make -C z80pack/cpmsim/srctools
 
-          git clone --depth 1 https://codeberg.org/EtchedPixels/Virtual68.git Virtual68
+          scripts/sdk/retry git clone --depth 1 https://codeberg.org/EtchedPixels/Virtual68.git Virtual68
           make -C Virtual68
-          git clone --depth 1 https://codeberg.org/EtchedPixels/EmulatorKit.git EmulatorKit
+          scripts/sdk/retry git clone --depth 1 https://codeberg.org/EtchedPixels/EmulatorKit.git EmulatorKit
           make -C EmulatorKit 68knano
           make -C EmulatorKit tiny68k || true
 
@@ -562,6 +584,7 @@ jobs:
 
   bundle_release:
     needs: bundle
+    if: always() && needs.bundle.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
