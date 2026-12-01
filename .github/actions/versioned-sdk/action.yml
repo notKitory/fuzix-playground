@@ -1,0 +1,121 @@
+name: Build versioned FUZIX SDKs
+description: Build versioned FUZIX SDKs on the selected host
+inputs:
+  host:
+    description: FUZIX host identifier
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install build tools on Linux
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          byacc bison build-essential flex gputils libbsd-dev libmd-dev make perl pkg-config texinfo
+        for package in cc65 sdcc gcc-arm-none-eabi gcc-riscv64-unknown-elf gcc-xtensa-lx106; do
+          if ! sudo apt-get install -y --no-install-recommends "$package"; then
+            echo "::warning::Optional cross-compiler package unavailable: $package"
+          fi
+        done
+        mkdir -p "$RUNNER_TEMP/cross-bin"
+        for tool in /usr/bin/riscv64-unknown-elf-*; do
+          if [ -x "$tool" ]; then
+            name=${tool##*/riscv64-unknown-elf-}
+            ln -s "$tool" "$RUNNER_TEMP/cross-bin/riscv-unknown-elf-$name"
+          fi
+        done
+        echo "$RUNNER_TEMP/cross-bin" >> "$GITHUB_PATH"
+
+    - name: Install build tools on macOS
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install byacc bison flex gputils make pkg-config binutils
+        for package in cc65 sdcc arm-none-eabi-gcc; do
+          if ! brew install "$package"; then
+            echo "::warning::Optional cross-compiler package unavailable: $package"
+          fi
+        done
+        for directory in make/libexec/gnubin bison/bin flex/bin; do
+          echo "$(brew --prefix)/opt/$directory" >> "$GITHUB_PATH"
+        done
+        mkdir -p "$RUNNER_TEMP/cross-bin"
+        ln -s "$(brew --prefix binutils)/bin/gar" "$RUNNER_TEMP/cross-bin/ar"
+        echo "$RUNNER_TEMP/cross-bin" >> "$GITHUB_PATH"
+
+    - name: Cache the Motorola cross-compiler
+      id: m68k-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/m68k
+        key: m68k-elf-${{ inputs.host }}-${{ hashFiles('scripts/sdk/build-m68k') }}
+
+    - name: Build the Motorola cross-compiler when missing
+      id: m68k-build
+      continue-on-error: true
+      shell: bash
+      run: |
+        compiler="$RUNNER_TEMP/m68k/bin/m68k-elf-gcc"
+        if [[ -x "$compiler" && -f "$("$compiler" -print-libgcc-file-name)" ]]; then
+          exit 0
+        fi
+        if ! scripts/sdk/build-m68k "$RUNNER_TEMP/m68k"; then
+          rm -rf -- "$RUNNER_TEMP/m68k"
+          exit 1
+        fi
+
+    - name: Save the working Motorola cross-compiler
+      if: steps.m68k-cache.outputs.cache-hit != 'true' && steps.m68k-build.outcome == 'success'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/m68k
+        key: ${{ steps.m68k-cache.outputs.cache-primary-key }}
+
+    - name: Prepare the reusable compiler bundle
+      shell: bash
+      run: |
+        sudo mkdir -p /opt/fcc/bin
+        sudo chown -R "$(id -un)" /opt/fcc
+        scripts/sdk/toolchains "$SDK_HOST" "$RUNNER_TEMP/tools" "$GITHUB_WORKSPACE/upstream-inputs" "$RUNNER_TEMP/m68k"
+        python3 scripts/sdk/registry.py tools "$RUNNER_TEMP/tools" "$SDK_HOST" artifacts/versioned
+
+    - name: Read reports for revisions being retried
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/repairs"
+        while IFS=' ' read -r commit release asset; do
+          scripts/sdk/retry gh release download "$release" --repo "$GITHUB_REPOSITORY" --pattern "$asset" \
+              --clobber --output "$RUNNER_TEMP/repairs/$commit.json"
+        done < <(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); [print(sha,p["repair_releases"][sha],asset) for sha,asset in p["repair_manifests"].items()]' "plans/$SDK_HOST.json")
+
+    - name: Package upstream runtimes and check the existing example
+      shell: bash
+      run: |
+        while IFS= read -r commit; do
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit in plan" >&2
+            exit 1
+          fi
+          snapshot="$GITHUB_WORKSPACE/upstream-inputs/fuzix-$commit.tar.gz"
+          mkdir -p "$RUNNER_TEMP/source-$commit" "artifacts/versioned/$commit"
+          tar -xzf "$snapshot" -C "$RUNNER_TEMP/source-$commit"
+          package_options=()
+          retry_manifest="$RUNNER_TEMP/repairs/$commit.json"
+          if [ -f "$retry_manifest" ]; then
+            package_options=(--retry-from "$retry_manifest")
+          else
+            kit="$RUNNER_TEMP/kit-$commit"
+            mkdir -p "$kit/source" "$kit/support/scripts/sdk"
+            tar -xzf "$snapshot" -C "$kit/source"
+            cp scripts/sdk/{package.py,recipe.mk,fuzix-cc} "$kit/support/scripts/sdk/"
+            cp hello.c "$kit/support/"
+            printf '%s\n' "$commit" > "$kit/commit"
+            tar -C "$kit" -cf - commit source support | gzip -n > "artifacts/versioned/$commit/fuzix-source.tar.gz"
+          fi
+          python3 scripts/sdk/package.py "$RUNNER_TEMP/source-$commit" --commit "$commit" \
+              --host "$SDK_HOST" --tools "$RUNNER_TEMP/tools" --output "artifacts/versioned/$commit" "${package_options[@]}"
+        done < <(python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["build"]))' "plans/$SDK_HOST.json")

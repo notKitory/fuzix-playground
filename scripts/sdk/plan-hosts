@@ -1,0 +1,37 @@
+#!/bin/bash
+set -euo pipefail
+
+upstream=$1
+mkdir -p plans
+for host in linux-amd64 linux-arm64 darwin-arm64; do
+    scripts/sdk/retry python3 scripts/sdk/registry.py plan \
+        "$upstream" "$GITHUB_REPOSITORY" "plans/$host.json" --host "$host" --revision "$REQUESTED_REVISION"
+    state=$(scripts/sdk/retry python3 scripts/sdk/bundle.py state "$GITHUB_REPOSITORY" "$host")
+    read -r missing_legacy stale <<< "$state"
+    python3 - "$host" "$missing_legacy" "$stale" "$REFRESH_LEGACY" <<'PY' >> "$GITHUB_OUTPUT"
+import json
+from pathlib import Path
+import sys
+
+host, missing_legacy, stale, refresh_legacy = sys.argv[1:]
+file = Path("plans") / f"{host}.json"
+plan = json.loads(file.read_text())
+plan["legacy"] = missing_legacy == "true" or refresh_legacy == "true"
+file.write_text(json.dumps(plan) + "\n")
+key = host.replace("-", "_")
+print(f"{key}_build={str(bool(plan['build']) or plan['legacy']).lower()}")
+print(f"{key}_publish={str(plan['publish'] or plan['legacy'] or stale == 'true').lower()}")
+PY
+done
+python3 - <<'PY' >> "$GITHUB_OUTPUT"
+import json
+from pathlib import Path
+
+plans = [json.loads(path.read_text()) for path in sorted(Path("plans").glob("*.json"))
+         if path.name != "inputs.json"]
+commits = list(dict.fromkeys(commit for plan in plans for commit in plan["build"]))
+legacy = any(plan["legacy"] for plan in plans)
+Path("plans/inputs.json").write_text(json.dumps({"build": commits}) + "\n")
+print("native_inputs=" + str(bool(commits) or legacy).lower())
+print("legacy=" + str(legacy).lower())
+PY

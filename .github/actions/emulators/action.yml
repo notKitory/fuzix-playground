@@ -1,0 +1,74 @@
+name: Build and package FUZIX emulators
+description: Build and package FUZIX emulators on the selected host
+inputs:
+  host:
+    description: FUZIX host identifier
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install emulator build dependencies (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          build-essential ca-certificates curl git libbsd-dev libboost-dev \
+          libboost-program-options-dev libjpeg-dev make pkg-config tcl zlib1g-dev
+
+    - name: Install emulator build dependencies (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install make pkg-config
+        echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+    - name: Build z80pack, Virtual68 and EmulatorKit
+      shell: bash
+      run: |
+        set -eux
+        scripts/sdk/retry git clone --depth 1 https://github.com/udo-munk/z80pack.git z80pack
+        if [ -d z80pack/cpmsim/srcsim ]; then
+          (
+            cd z80pack/cpmsim/srcsim
+            make || make -f Makefile.linux || make -f Makefile.linuxc
+          )
+        fi
+        if [ ! -x z80pack/cpmsim/cpmsim ]; then
+          make -C z80pack
+        fi
+        make -C z80pack/cpmsim/srctools
+
+        scripts/sdk/retry git clone --depth 1 https://codeberg.org/EtchedPixels/Virtual68.git Virtual68
+        make -C Virtual68
+        scripts/sdk/retry git clone --depth 1 https://codeberg.org/EtchedPixels/EmulatorKit.git EmulatorKit
+        make -C EmulatorKit 68knano
+        make -C EmulatorKit tiny68k || true
+
+    - name: Package each emulator separately
+      shell: bash
+      run: |
+        set -eux
+        arch="${{ inputs.host }}"
+        mkdir -p artifacts/legacy packages/cpmsim/srctools packages/v68 packages/68knano
+        cp z80pack/cpmsim/cpmsim packages/cpmsim/
+        cp z80pack/cpmsim/srctools/cpmrecv z80pack/cpmsim/srctools/cpmsend packages/cpmsim/srctools/
+        cp -a z80pack/cpmsim/conf packages/cpmsim/
+
+        cp Virtual68/v68 packages/v68/
+        curl -fL --retry 3 -o v68-media.tar.gz https://fuzix.org/downloads/v68.tar.gz
+        tar -C packages/v68 -xzf v68-media.tar.gz boot.dat disk.img
+
+        cp EmulatorKit/68knano packages/68knano/
+        curl -fL --retry 3 -o packages/68knano/disk.img https://fuzix.org/downloads/0.4/68knano/emu-ide.img
+        curl -fL --retry 3 -o packages/68knano/68knano.rom https://fuzix.org/downloads/0.4/68knano/fuzix.rom
+
+        if [ -x EmulatorKit/tiny68k ]; then
+          mkdir packages/tiny68k
+          cp EmulatorKit/tiny68k packages/v68/disk.img packages/v68/boot.dat packages/tiny68k/
+        fi
+        for package in packages/*; do
+          name="${package##*/}"
+          test -x "$package/$name"
+          tar -C "$package" -czf "artifacts/legacy/fuzix-emulator-$name-$arch.tar.gz" .
+        done

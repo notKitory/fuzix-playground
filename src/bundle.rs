@@ -2,7 +2,7 @@ use crate::toolchain::{
     asset_request, install_directory, replace_file, request_asset, unpack_asset,
 };
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{hash_map::DefaultHasher, BTreeMap};
 use std::fs;
@@ -13,10 +13,20 @@ use std::time::Duration;
 
 const RELEASE: &str = "sdk-full-v1";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Index {
     schema: u32,
     asset: String,
+    #[serde(default)]
+    generation: u64,
+    #[serde(default)]
+    sdk_generation: u64,
+}
+
+impl Index {
+    fn freshness(&self) -> (u64, u64) {
+        (self.sdk_generation, self.generation)
+    }
 }
 
 pub(crate) struct Bundles {
@@ -75,34 +85,54 @@ impl Bundles {
             .join(format!("{:016x}", hash.finish()))
             .join(self.host);
         let pointer = cache.join("current");
-        let installed = fs::read_to_string(&pointer)
+        let cached_index = fs::read_to_string(&pointer)
             .ok()
-            .filter(|asset| self.valid_asset(asset.trim()))
-            .map(|asset| cache.join(asset.trim()))
-            .filter(|directory| self.valid(directory, repo));
+            .map(|value| {
+                serde_json::from_str::<Index>(&value).unwrap_or_else(|_| Index {
+                    schema: 1,
+                    asset: value.trim().to_owned(),
+                    generation: 0,
+                    sdk_generation: 0,
+                })
+            })
+            .filter(|index| {
+                self.valid_asset(&index.asset) && self.valid(&cache.join(&index.asset), repo)
+            });
+        let installed = cached_index.as_ref().map(|index| cache.join(&index.asset));
 
-        let index_name = format!("bundle-{}.json", self.host);
-        let response = match asset_request(repo, RELEASE, &index_name)
-            .timeout(Duration::from_secs(10))
-            .call()
-        {
-            Ok(response) => response,
-            Err(ureq::Error::Status(404 | 500..=599, _)) | Err(ureq::Error::Transport(_)) => {
-                return Ok(installed);
+        let host_release = format!("{RELEASE}-{}", self.host);
+        let cross_release = format!("{host_release}-cross");
+        let mut best = self
+            .index(repo, &host_release)?
+            .map(|index| (&host_release[..], index, true));
+        if self.host == "darwin-arm64" {
+            if let Some(index) = self.index(repo, &cross_release)? {
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, native, _)| index.freshness() > native.freshness())
+                {
+                    best = Some((&cross_release[..], index, false));
+                }
             }
-            Err(error) => {
-                return Err(error).context("Could not read the complete SDK package index")
-            }
+        }
+        if best.is_none() && installed.is_none() {
+            best = self
+                .index(repo, RELEASE)?
+                .map(|index| (RELEASE, index, true));
+        }
+        let Some((release, index, native)) = best else {
+            return Ok(installed);
         };
-        let index: Index = serde_json::from_reader(response.into_reader().take(64 * 1024))
-            .context("Invalid complete SDK package index")?;
-        if index.schema != 1 || !self.valid_asset(&index.asset) {
-            bail!("Invalid complete SDK archive in the package index");
+        if cached_index.as_ref().is_some_and(|cached| {
+            cached.freshness() > index.freshness()
+                || (cached.freshness() == index.freshness() && !native)
+        }) {
+            return Ok(installed);
         }
         let destination = cache.join(&index.asset);
         if !destination.is_dir() {
             let result = install_directory(&destination, |directory| {
-                let response = request_asset(repo, RELEASE, &index.asset)
+                let response = request_asset(repo, release, &index.asset)
                     .context("Could not download the complete FUZIX package")?;
                 unpack_asset(response, &index.asset, directory)?;
                 if !self.valid(directory, repo) {
@@ -124,10 +154,34 @@ impl Bundles {
         if !self.valid(&destination, repo) {
             bail!("Invalid cached complete FUZIX package");
         }
-        if installed.as_ref() != Some(&destination) {
-            replace_file(&pointer, index.asset.as_bytes())?;
+        if cached_index.as_ref().is_none_or(|cached| {
+            cached.asset != index.asset || cached.freshness() != index.freshness()
+        }) {
+            replace_file(&pointer, &serde_json::to_vec(&index)?)?;
         }
         Ok(Some(destination))
+    }
+
+    fn index(&self, repo: &str, release: &str) -> Result<Option<Index>> {
+        let name = format!("bundle-{}.json", self.host);
+        let response = match asset_request(repo, release, &name)
+            .timeout(Duration::from_secs(8))
+            .call()
+        {
+            Ok(response) => response,
+            Err(ureq::Error::Status(404 | 500..=599, _)) | Err(ureq::Error::Transport(_)) => {
+                return Ok(None)
+            }
+            Err(error) => {
+                return Err(error).context("Could not read the complete SDK package index")
+            }
+        };
+        let index: Index = serde_json::from_reader(response.into_reader().take(64 * 1024))
+            .context("Invalid complete SDK package index")?;
+        if index.schema != 1 || !self.valid_asset(&index.asset) {
+            bail!("Invalid complete SDK archive in the package index");
+        }
+        Ok(Some(index))
     }
 
     fn valid_asset(&self, asset: &str) -> bool {

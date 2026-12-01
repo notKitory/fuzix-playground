@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/prebuilt.yml'
+      - '.github/actions/**'
       - 'scripts/**'
       - 'src/**'
       - 'Cargo.toml'
@@ -20,9 +21,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: fuzix-versioned-sdk-v1
-  cancel-in-progress: false
 
 env:
   UPSTREAM_FUZIX: https://codeberg.org/EtchedPixels/FUZIX.git
@@ -31,16 +29,20 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     outputs:
-      build: ${{ steps.plan.outputs.build }}
-      bundle: ${{ steps.plan.outputs.bundle }}
+      linux_amd64_build: ${{ steps.plan.outputs.linux_amd64_build }}
+      linux_amd64_publish: ${{ steps.plan.outputs.linux_amd64_publish }}
+      linux_arm64_build: ${{ steps.plan.outputs.linux_arm64_build }}
+      linux_arm64_publish: ${{ steps.plan.outputs.linux_arm64_publish }}
+      darwin_arm64_build: ${{ steps.plan.outputs.darwin_arm64_build }}
+      darwin_arm64_publish: ${{ steps.plan.outputs.darwin_arm64_publish }}
+      native_inputs: ${{ steps.plan.outputs.native_inputs }}
       legacy: ${{ steps.plan.outputs.legacy }}
-      publish: ${{ steps.plan.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Find tags and commits that change SDK inputs
+      - name: Plan SDK updates independently for each host
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -55,191 +57,67 @@ jobs:
           git -C "$upstream" config remote.origin.partialclonefilter blob:none
           scripts/sdk/retry git -C "$upstream" fetch --filter=blob:none --tags origin \
             refs/heads/master:refs/remotes/origin/master
-          scripts/sdk/retry python3 scripts/sdk/registry.py plan "$upstream" "$GITHUB_REPOSITORY" plan.json \
-              --revision "$REQUESTED_REVISION"
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          with open("plan.json") as file:
-              plan = json.load(file)
-          print("build=" + str(bool(plan["build"])).lower())
-          print("publish=" + str(plan["publish"]).lower())
-          PY
-          bundle=$(scripts/sdk/retry python3 scripts/sdk/bundle.py stale "$GITHUB_REPOSITORY")
-          if [ "$REFRESH_LEGACY" != true ]; then
-            cli_count=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/prebuilt-latest" \
-              --jq '[.assets[].name | select(startswith("bundle-cli-") and endswith(".json"))] | length') || cli_count=0
-            if [ "$cli_count" != 3 ]; then
-              REFRESH_LEGACY=true
-            fi
-          fi
-          printf 'legacy=%s\nbundle=%s\n' "$REFRESH_LEGACY" "$bundle" >> "$GITHUB_OUTPUT"
-
-      - name: Fetch upstream sources once for all SDK jobs
-        if: steps.plan.outputs.build == 'true' || steps.plan.outputs.legacy == 'true'
-        env:
-          BUILD_LEGACY: ${{ steps.plan.outputs.legacy }}
-        run: scripts/sdk/fetch-inputs "$RUNNER_TEMP/upstream" plan.json "$BUILD_LEGACY" upstream-inputs
+          scripts/sdk/plan-hosts "$upstream"
 
       - uses: actions/upload-artifact@v4
-        if: steps.plan.outputs.build == 'true' || steps.plan.outputs.legacy == 'true'
+        with:
+          name: sdk-plans
+          path: plans
+          if-no-files-found: error
+
+      - name: Fetch upstream sources once for the native builds
+        if: steps.plan.outputs.native_inputs == 'true'
+        env:
+          BUILD_LEGACY: ${{ steps.plan.outputs.legacy }}
+        run: scripts/sdk/fetch-inputs "$RUNNER_TEMP/upstream" plans/inputs.json "$BUILD_LEGACY" upstream-inputs
+
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.native_inputs == 'true'
         with:
           name: sdk-inputs
           path: upstream-inputs
           compression-level: 0
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
-        if: steps.plan.outputs.publish == 'true'
-        with:
-          name: sdk-plan
-          path: plan.json
-          if-no-files-found: error
-
-  build:
+  build_linux_amd64:
+    name: Build native FUZIX components (linux-amd64)
     needs: plan
-    if: needs.plan.outputs.build == 'true'
-    name: Build SDKs on ${{ matrix.host }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { host: linux-amd64, runner: ubuntu-24.04 }
-          - { host: linux-arm64, runner: ubuntu-24.04-arm }
-          - { host: darwin-arm64, runner: macos-latest }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 105
+    if: needs.plan.outputs.linux_amd64_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 160
     env:
-      SDK_HOST: ${{ matrix.host }}
       PYTHONDONTWRITEBYTECODE: 1
-
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: sdk-plan
+          name: sdk-plans
+          path: plans
       - uses: actions/download-artifact@v4
         with:
           name: sdk-inputs
           path: upstream-inputs
-
-      - name: Install build tools on Linux
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            byacc bison build-essential flex gputils libbsd-dev libmd-dev make perl pkg-config texinfo
-          for package in cc65 sdcc gcc-arm-none-eabi gcc-riscv64-unknown-elf gcc-xtensa-lx106; do
-            if ! sudo apt-get install -y --no-install-recommends "$package"; then
-              echo "::warning::Optional cross-compiler package unavailable: $package"
-            fi
-          done
-          mkdir -p "$RUNNER_TEMP/cross-bin"
-          for tool in /usr/bin/riscv64-unknown-elf-*; do
-            if [ -x "$tool" ]; then
-              name=${tool##*/riscv64-unknown-elf-}
-              ln -s "$tool" "$RUNNER_TEMP/cross-bin/riscv-unknown-elf-$name"
-            fi
-          done
-          echo "$RUNNER_TEMP/cross-bin" >> "$GITHUB_PATH"
-
-      - name: Install build tools on macOS
-        if: runner.os == 'macOS'
-        run: |
-          brew install byacc bison flex gputils make pkg-config binutils
-          for package in cc65 sdcc arm-none-eabi-gcc; do
-            if ! brew install "$package"; then
-              echo "::warning::Optional cross-compiler package unavailable: $package"
-            fi
-          done
-          for directory in make/libexec/gnubin bison/bin flex/bin; do
-            echo "$(brew --prefix)/opt/$directory" >> "$GITHUB_PATH"
-          done
-          mkdir -p "$RUNNER_TEMP/cross-bin"
-          ln -s "$(brew --prefix binutils)/bin/gar" "$RUNNER_TEMP/cross-bin/ar"
-          echo "$RUNNER_TEMP/cross-bin" >> "$GITHUB_PATH"
-
-      - name: Cache the Motorola cross-compiler
-        id: m68k-cache
-        uses: actions/cache/restore@v4
+      - uses: ./.github/actions/build-host
         with:
-          path: ${{ runner.temp }}/m68k
-          key: m68k-elf-${{ matrix.host }}-${{ hashFiles('scripts/sdk/build-m68k') }}
-
-      - name: Build the Motorola cross-compiler when missing
-        id: m68k-build
-        continue-on-error: true
-        run: |
-          compiler="$RUNNER_TEMP/m68k/bin/m68k-elf-gcc"
-          if [[ -x "$compiler" && -f "$("$compiler" -print-libgcc-file-name)" ]]; then
-            exit 0
-          fi
-          if ! scripts/sdk/build-m68k "$RUNNER_TEMP/m68k"; then
-            rm -rf -- "$RUNNER_TEMP/m68k"
-            exit 1
-          fi
-
-      - name: Save the working Motorola cross-compiler
-        if: steps.m68k-cache.outputs.cache-hit != 'true' && steps.m68k-build.outcome == 'success'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/m68k
-          key: ${{ steps.m68k-cache.outputs.cache-primary-key }}
-
-      - name: Prepare the reusable compiler bundle
-        run: |
-          sudo mkdir -p /opt/fcc/bin
-          sudo chown -R "$(id -un)" /opt/fcc
-          scripts/sdk/toolchains "$SDK_HOST" "$RUNNER_TEMP/tools" "$GITHUB_WORKSPACE/upstream-inputs" "$RUNNER_TEMP/m68k"
-          python3 scripts/sdk/registry.py tools "$RUNNER_TEMP/tools" "$SDK_HOST" dist
-
-      - name: Read reports for revisions being retried
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/repairs"
-          while IFS=' ' read -r commit asset; do
-            scripts/sdk/retry gh release download "sdk-$commit" --repo "$GITHUB_REPOSITORY" --pattern "$asset" \
-                --clobber --output "$RUNNER_TEMP/repairs/$commit.json"
-          done < <(python3 -c 'import json; [print(sha, asset) for sha, asset in json.load(open("plan.json"))["repair_manifests"].items()]')
-
-      - name: Package upstream runtimes and check the existing example
-        run: |
-          while IFS= read -r commit; do
-            if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "Invalid commit in plan" >&2
-              exit 1
-            fi
-            snapshot="$GITHUB_WORKSPACE/upstream-inputs/fuzix-$commit.tar.gz"
-            mkdir -p "$RUNNER_TEMP/source-$commit" "dist/$commit"
-            tar -xzf "$snapshot" -C "$RUNNER_TEMP/source-$commit"
-            package_options=()
-            retry_manifest="$RUNNER_TEMP/repairs/$commit.json"
-            if [ -f "$retry_manifest" ]; then
-              package_options=(--retry-from "$retry_manifest")
-            elif [ "$SDK_HOST" = linux-amd64 ]; then
-              kit="$RUNNER_TEMP/kit-$commit"
-              mkdir -p "$kit/source" "$kit/support/scripts/sdk"
-              tar -xzf "$snapshot" -C "$kit/source"
-              cp scripts/sdk/{package.py,recipe.mk,fuzix-cc} "$kit/support/scripts/sdk/"
-              cp hello.c "$kit/support/"
-              printf '%s\n' "$commit" > "$kit/commit"
-              tar -C "$kit" -cf - commit source support | gzip -n > "dist/$commit/fuzix-source.tar.gz"
-            fi
-            python3 scripts/sdk/package.py "$RUNNER_TEMP/source-$commit" --commit "$commit" \
-                --host "$SDK_HOST" --tools "$RUNNER_TEMP/tools" --output "dist/$commit" "${package_options[@]}"
-          done < <(python3 -c 'import json; print(*json.load(open("plan.json"))["build"], sep="\n")')
-
+          host: linux-amd64
       - uses: actions/upload-artifact@v4
         with:
-          name: sdk-${{ matrix.host }}
-          path: dist
+          name: native-linux-amd64
+          path: artifacts
+          compression-level: 0
           if-no-files-found: error
 
-  publish:
-    needs: [plan, build]
-    if: always() && needs.plan.result == 'success' && needs.plan.outputs.publish == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped')
+  publish_linux_amd64:
+    name: Publish native FUZIX package (linux-amd64)
+    needs: [plan, build_linux_amd64]
+    if: |
+      always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.linux_amd64_publish == 'true' &&
+      (needs.build_linux_amd64.result == 'success' || needs.build_linux_amd64.result == 'skipped')
+    concurrency:
+      group: fuzix-native-linux-amd64
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -249,343 +127,213 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: sdk-plan
+          name: sdk-plans
+          path: plans
       - uses: actions/download-artifact@v4
-        if: needs.plan.outputs.build == 'true'
+        if: needs.build_linux_amd64.result == 'success'
         with:
-          pattern: sdk-*-*
-          path: reports
-      - name: Publish SDKs before advancing the catalog
+          name: native-linux-amd64
+          path: artifacts
+      - name: Publish this host
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONDONTWRITEBYTECODE: 1
-        run: python3 scripts/sdk/registry.py publish "$GITHUB_REPOSITORY" plan.json reports
+        run: scripts/sdk/publish-host linux-amd64
 
-  legacy_sdk:
+  build_linux_arm64:
+    name: Build native FUZIX components (linux-arm64)
     needs: plan
-    if: needs.plan.outputs.legacy == 'true'
-    name: CLI and SDK (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: linux-amd64, runner: ubuntu-24.04 }
-          - { arch: linux-arm64, runner: ubuntu-24.04-arm }
-          - { arch: darwin-arm64, runner: macos-latest }
-
+    if: needs.plan.outputs.linux_arm64_build == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 160
     env:
-      FUZIX_IMAGE_BASE: https://fuzix.org/downloads/0.4/z80pack
-
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v4
-        with:
-          name: sdk-inputs
-          path: upstream-inputs
-
-      - name: Install SDK build dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            automake byacc bison build-essential ca-certificates curl flex git \
-            gputils libbsd-dev libmd-dev make perl pkg-config texinfo
-          sudo update-alternatives --set yacc /usr/bin/byacc || true
-
-      - name: Install SDK build dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install byacc bison flex gputils make pkg-config binutils
-
-      - name: Configure SDK build paths
-        run: |
-          sudo mkdir -p /opt/fcc/bin
-          sudo chown -R "$USER" /opt/fcc
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            for path in make/libexec/gnubin bison/bin flex/bin; do
-              echo "$(brew --prefix)/opt/$path" >> "$GITHUB_PATH"
-            done
-            ln -sf "$(brew --prefix binutils)/bin/gar" /opt/fcc/bin/ar
-          fi
-          echo /opt/fcc/bin >> "$GITHUB_PATH"
-
-      - name: Build compiler and FUZIX SDK tools
-        run: |
-          set -eux
-          root="$PWD/work"
-          inputs="$GITHUB_WORKSPACE/upstream-inputs"
-          mkdir -p "$root/src/Fuzix-Bintools" "$root/src/Fuzix-Compiler-Kit" "$root/src/FUZIX"
-          tar -xzf "$inputs/Fuzix-Bintools.tar.gz" -C "$root/src/Fuzix-Bintools"
-          make -C "$root/src/Fuzix-Bintools" install
-
-          tar -xzf "$inputs/Fuzix-Compiler-Kit.tar.gz" -C "$root/src/Fuzix-Compiler-Kit"
-          if [ "$(uname -s)" = "Darwin" ]; then
-            find "$root/src/Fuzix-Compiler-Kit" -name Makefile -exec sed -i.bak 's/-lbsd//g' {} +
-            # Use a Mach-O archive for the host emulator. GNU ar is needed for FUZIX target libraries.
-            sed -i.bak 's|ar r $(LIBNAME) $(OBJS)|/usr/bin/libtool -static -o $(LIBNAME) $(OBJS)|' \
-              "$root/src/Fuzix-Compiler-Kit/test/lib65c816/src/Makefile"
-          else
-            sed -i 's/-o cpp -lbsd/-o cpp -Wl,-Bstatic -lbsd -lmd -Wl,-Bdynamic/' \
-              "$root/src/Fuzix-Compiler-Kit/Preprocessor/Makefile"
-          fi
-          make -C "$root/src/Fuzix-Compiler-Kit" bootstuff
-          make -C "$root/src/Fuzix-Compiler-Kit" install
-          ln -sf fcc /opt/fcc/bin/cc85
-          cc -O2 -include "$GITHUB_WORKSPACE/scripts/fcc-paths.h" \
-            "$root/src/Fuzix-Compiler-Kit/cc.c" -o /opt/fcc/bin/fcc-relocatable
-
-          commit=$(cat "$inputs/legacy-fuzix.commit")
-          tar -xzf "$inputs/fuzix-$commit.tar.gz" -C "$root/src/FUZIX"
-          make -C "$root/src/FUZIX/Standalone" ucp
-          make -C "$root/src/FUZIX/Library" tools/binman85 tools/liberror tools/syscall_8080
-          make -C "$root/src/FUZIX/Library/libs" -f Makefile.8080
-
-      - name: Build GNU Make for the SDK
-        run: |
-          set -eux
-          cd work
-          curl -fL --retry 3 -o make.tar.gz https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz
-          echo 'dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3  make.tar.gz' | shasum -a 256 -c
-          tar -xzf make.tar.gz
-          cd make-4.4.1
-          ./configure --disable-nls --without-guile
-          make -j2
-
-      - name: Package SDK
-        run: |
-          set -eux
-          root="$PWD/work"
-          sdk="$root/sdk"
-          arch="${{ matrix.arch }}"
-          mkdir -p "$sdk/toolchain" "$sdk/fuzix/include" "$sdk/fuzix/libs" \
-            "$sdk/fuzix/tools" "$sdk/fuzix/images" dev-dist
-          printf '%s\n' "$arch" > "$sdk/platform"
-          cp -a /opt/fcc/. "$sdk/toolchain/"
-          rm -f "$sdk/toolchain/bin/ar"
-          ln -sf fcc-relocatable "$sdk/toolchain/bin/fcc"
-          cp "$root/make-4.4.1/make" "$sdk/toolchain/bin/make"
-          cp -a "$root/src/FUZIX/Library/include/." "$sdk/fuzix/include/"
-          cp "$root/src/FUZIX/Library/libs/"*.a "$sdk/fuzix/libs/"
-          cp "$root/src/FUZIX/Library/libs/"*.o "$sdk/fuzix/libs/"
-          cp "$root/src/FUZIX/Library/tools/binman85" "$sdk/fuzix/tools/"
-          cp "$root/src/FUZIX/Standalone/ucp" "$sdk/fuzix/"
-          curl -fL --retry 3 -o "$sdk/fuzix/images/boot.dsk" "$FUZIX_IMAGE_BASE/boot.dsk"
-          curl -fL --retry 3 -o "$sdk/fuzix/images/hd-fuzix.dsk" "$FUZIX_IMAGE_BASE/hd-fuzix.dsk"
-
-          test -x "$sdk/toolchain/bin/fcc-relocatable"
-          test -x "$sdk/toolchain/bin/make"
-          test -x "$sdk/toolchain/bin/asz80"
-          test -x "$sdk/toolchain/bin/ldz80"
-          test -s "$sdk/toolchain/lib/z80/libz80.a"
-          test -x "$sdk/fuzix/tools/binman85"
-          test -x "$sdk/fuzix/ucp"
-          test -s "$sdk/fuzix/libs/crt0_8080.o"
-          test -n "$(ar t "$sdk/fuzix/libs/libc8080.a")"
-          test -n "$(ar t "$sdk/toolchain/lib/8080/lib8080.a")"
-          if [ "$(uname -s)" = "Linux" ]; then
-            needed="$(readelf -d "$sdk/toolchain/lib/cpp")"
-            if grep -Eq 'lib(bsd|md)\.so' <<< "$needed"; then
-              echo 'The SDK preprocessor must not depend on a system libbsd or libmd.' >&2
-              exit 1
-            fi
-          fi
-          tar -C "$sdk" -czf "dev-dist/fuzix-sdk-$arch.tar.gz" platform toolchain fuzix
-
-      - name: Build and package Motorola 68k SDK
-        continue-on-error: true
-        run: |
-          set -eux
-          root="$PWD/work"
-          sdk="$root/sdk-m68k"
-          fuzix="$root/src/FUZIX-m68k"
-          arch="${{ matrix.arch }}"
-          mkdir -p "$fuzix"
-          scripts/sdk/build-m68k "$sdk"
-          export PATH="$sdk/bin:$PATH"
-
-          inputs="$GITHUB_WORKSPACE/upstream-inputs"
-          commit=$(cat "$inputs/legacy-fuzix.commit")
-          tar -xzf "$inputs/fuzix-$commit.tar.gz" -C "$fuzix"
-          make -C "$fuzix/Standalone" elf2aout
-          make -C "$fuzix/Library" tools/syscall_68000 tools/liberror
-          make -C "$fuzix/Library/libs" -f Makefile.68000 CC='m68k-elf-gcc -std=gnu11'
-
-          mkdir -p "$sdk/fuzix/include" "$sdk/fuzix/libs" "$sdk/fuzix/tools"
-          cp -a "$fuzix/Library/include/." "$sdk/fuzix/include/"
-          cp -L "$fuzix/Library/libs/"lib*68000.a "$fuzix/Library/libs/"crt0*68000.o "$sdk/fuzix/libs/"
-          cp "$fuzix/Library/elf2flt.ld" "$sdk/fuzix/"
-          install -m 755 "$fuzix/Standalone/elf2aout" "$sdk/fuzix/tools/elf2aout"
-          install -m 755 "$GITHUB_WORKSPACE/scripts/fuzix-m68k-cc" "$sdk/bin/fuzix-m68k-cc"
-          printf '%s\n' "$arch" > "$sdk/platform"
-          tar -C "$sdk" -czf "$GITHUB_WORKSPACE/dev-dist/fuzix-sdk-m68k-$arch.tar.gz" .
-
-      - name: Build and package CLI
-        run: |
-          set -eux
-          arch="${{ matrix.arch }}"
-          cargo build --release
-          mkdir -p dist
-          tar -C target/release -czf "dist/fuzix-cli-$arch.tar.gz" fuzix
-          printf '{"schema":1,"commit":"%s"}\n' "$GITHUB_SHA" > "dist/bundle-cli-$arch.json"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-sdk-${{ matrix.arch }}
-          path: dev-dist/*.tar.gz
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-cli-${{ matrix.arch }}
-          path: dist
-          if-no-files-found: error
-
-  emulators:
-    needs: plan
-    if: needs.plan.outputs.legacy == 'true'
-    name: Emulators (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: linux-amd64, runner: ubuntu-24.04 }
-          - { arch: linux-arm64, runner: ubuntu-24.04-arm }
-          - { arch: darwin-arm64, runner: macos-latest }
-
+      PYTHONDONTWRITEBYTECODE: 1
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      - name: Install emulator build dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl git libbsd-dev libboost-dev \
-            libboost-program-options-dev libjpeg-dev make pkg-config tcl zlib1g-dev
-
-      - name: Install emulator build dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install make pkg-config
-          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
-
-      - name: Build z80pack, Virtual68 and EmulatorKit
-        run: |
-          set -eux
-          scripts/sdk/retry git clone --depth 1 https://github.com/udo-munk/z80pack.git z80pack
-          if [ -d z80pack/cpmsim/srcsim ]; then
-            (
-              cd z80pack/cpmsim/srcsim
-              make || make -f Makefile.linux || make -f Makefile.linuxc
-            )
-          fi
-          if [ ! -x z80pack/cpmsim/cpmsim ]; then
-            make -C z80pack
-          fi
-          make -C z80pack/cpmsim/srctools
-
-          scripts/sdk/retry git clone --depth 1 https://codeberg.org/EtchedPixels/Virtual68.git Virtual68
-          make -C Virtual68
-          scripts/sdk/retry git clone --depth 1 https://codeberg.org/EtchedPixels/EmulatorKit.git EmulatorKit
-          make -C EmulatorKit 68knano
-          make -C EmulatorKit tiny68k || true
-
-      - name: Package each emulator separately
-        run: |
-          set -eux
-          arch="${{ matrix.arch }}"
-          mkdir -p dist packages/cpmsim/srctools packages/v68 packages/68knano
-          cp z80pack/cpmsim/cpmsim packages/cpmsim/
-          cp z80pack/cpmsim/srctools/cpmrecv z80pack/cpmsim/srctools/cpmsend packages/cpmsim/srctools/
-          cp -a z80pack/cpmsim/conf packages/cpmsim/
-
-          cp Virtual68/v68 packages/v68/
-          curl -fL --retry 3 -o v68-media.tar.gz https://fuzix.org/downloads/v68.tar.gz
-          tar -C packages/v68 -xzf v68-media.tar.gz boot.dat disk.img
-
-          cp EmulatorKit/68knano packages/68knano/
-          curl -fL --retry 3 -o packages/68knano/disk.img https://fuzix.org/downloads/0.4/68knano/emu-ide.img
-          curl -fL --retry 3 -o packages/68knano/68knano.rom https://fuzix.org/downloads/0.4/68knano/fuzix.rom
-
-          if [ -x EmulatorKit/tiny68k ]; then
-            mkdir packages/tiny68k
-            cp EmulatorKit/tiny68k packages/v68/disk.img packages/v68/boot.dat packages/tiny68k/
-          fi
-          for package in packages/*; do
-            name="${package##*/}"
-            test -x "$package/$name"
-            tar -C "$package" -czf "dist/fuzix-emulator-$name-$arch.tar.gz" .
-          done
-
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-plans
+          path: plans
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-inputs
+          path: upstream-inputs
+      - uses: ./.github/actions/build-host
+        with:
+          host: linux-arm64
       - uses: actions/upload-artifact@v4
         with:
-          name: release-emulators-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          name: native-linux-arm64
+          path: artifacts
+          compression-level: 0
           if-no-files-found: error
 
-  legacy_release:
-    name: Publish CLI, SDK and emulator packages
+  publish_linux_arm64:
+    name: Publish native FUZIX package (linux-arm64)
+    needs: [plan, build_linux_arm64]
+    if: |
+      always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.linux_arm64_publish == 'true' &&
+      (needs.build_linux_arm64.result == 'success' || needs.build_linux_arm64.result == 'skipped')
+    concurrency:
+      group: fuzix-native-linux-arm64
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
-    needs: [legacy_sdk, emulators]
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          pattern: release-*
-          path: dist
-          merge-multiple: true
-
-      - uses: softprops/action-gh-release@v2
+          name: sdk-plans
+          path: plans
+      - uses: actions/download-artifact@v4
+        if: needs.build_linux_arm64.result == 'success'
         with:
-          tag_name: prebuilt-latest
-          name: Latest CLI, SDK and emulator packages
-          make_latest: true
-          overwrite_files: true
-          files: |
-            dist/*.tar.gz
-            dist/bundle-cli-*.json
-          fail_on_unmatched_files: true
+          name: native-linux-arm64
+          path: artifacts
+      - name: Publish this host
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONDONTWRITEBYTECODE: 1
+        run: scripts/sdk/publish-host linux-arm64
 
-  bundle:
-    needs: [plan, publish, legacy_release]
+  build_darwin_arm64:
+    name: Build native FUZIX components (darwin-arm64)
+    needs: plan
+    if: needs.plan.outputs.darwin_arm64_build == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 160
+    env:
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-plans
+          path: plans
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-inputs
+          path: upstream-inputs
+      - uses: ./.github/actions/build-host
+        with:
+          host: darwin-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-darwin-arm64
+          path: artifacts
+          compression-level: 0
+          if-no-files-found: error
+
+  publish_darwin_arm64:
+    name: Publish native FUZIX package (darwin-arm64)
+    needs: [plan, build_darwin_arm64]
     if: |
-      always() && needs.plan.result == 'success' &&
-      (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
-      (needs.plan.outputs.legacy != 'true' || needs.legacy_release.result == 'success') &&
-      (needs.plan.outputs.bundle == 'true' || needs.publish.result == 'success' || needs.legacy_release.result == 'success')
-    name: Assemble full package for ${{ matrix.host }}
+      always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.darwin_arm64_publish == 'true' &&
+      (needs.build_darwin_arm64.result == 'success' || needs.build_darwin_arm64.result == 'skipped')
+    concurrency:
+      group: fuzix-native-darwin-arm64
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-plans
+          path: plans
+      - uses: actions/download-artifact@v4
+        if: needs.build_darwin_arm64.result == 'success'
+        with:
+          name: native-darwin-arm64
+          path: artifacts
+      - name: Publish this host
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONDONTWRITEBYTECODE: 1
+        run: scripts/sdk/publish-host darwin-arm64
+
+  cross_darwin_arm64:
+    name: Cross-compile the macOS ARM64 CLI on Linux
+    needs: plan
+    if: needs.plan.outputs.darwin_arm64_publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        host: [linux-amd64, linux-arm64, darwin-arm64]
+    concurrency:
+      group: fuzix-build-cross-darwin-arm64
+      cancel-in-progress: false
+    outputs:
+      built: ${{ steps.cross_needed.outputs.needed }}
+    env:
+      CROSS_IMAGE: ghcr.io/rust-cross/cargo-zigbuild@sha256:84fe9183ba490e5b1fa812bf73212c81a7e2b3b39995dc9e139c7ac834b2ba34
+      PYTHONDONTWRITEBYTECODE: 1
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Bundle all SDK releases and emulator images
+      - name: Check whether this CLI revision has a fallback package
+        id: cross_needed
         env:
           GH_TOKEN: ${{ github.token }}
-          SDK_HOST: ${{ matrix.host }}
-          PYTHONDONTWRITEBYTECODE: 1
-        run: python3 scripts/sdk/bundle.py prepare "$GITHUB_REPOSITORY" "$SDK_HOST" full
+        run: |
+          needed=$(scripts/sdk/retry python3 scripts/sdk/bundle.py cross-needed "$GITHUB_REPOSITORY" darwin-arm64)
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
+      - name: Build and verify the Mach-O CLI
+        if: steps.cross_needed.outputs.needed == 'true'
+        run: |
+          scripts/sdk/retry docker pull "$CROSS_IMAGE"
+          docker run --rm --entrypoint /bin/sh -e MACOSX_DEPLOYMENT_TARGET=11.0 \
+            -v "$GITHUB_WORKSPACE:/io" -w /io "$CROSS_IMAGE" -ec '
+              rustup target add aarch64-apple-darwin
+              cargo zigbuild --release --target aarch64-apple-darwin
+            '
+          mkdir -p cross-cli
+          install -m 755 target/aarch64-apple-darwin/release/fuzix cross-cli/fuzix
+          python3 - <<'PY'
+          import struct
+          with open("cross-cli/fuzix", "rb") as binary:
+              magic, cpu, subtype, kind = struct.unpack("<4I", binary.read(16))
+          if (magic, cpu, kind) != (0xfeedfacf, 0x0100000c, 2):
+              raise SystemExit("Expected an arm64 Mach-O executable")
+          PY
       - uses: actions/upload-artifact@v4
+        if: steps.cross_needed.outputs.needed == 'true'
         with:
-          name: full-${{ matrix.host }}
+          name: cross-cli-darwin-arm64
+          path: cross-cli
+          if-no-files-found: error
+      - name: Assemble the macOS fallback from published native components
+        if: steps.cross_needed.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/sdk/retry python3 scripts/sdk/bundle.py prepare "$GITHUB_REPOSITORY" darwin-arm64 full \
+            --cli cross-cli/fuzix
+      - uses: actions/upload-artifact@v4
+        if: steps.cross_needed.outputs.needed == 'true'
+        with:
+          name: cross-full-darwin-arm64
           path: full
           compression-level: 0
           if-no-files-found: error
 
-  bundle_release:
-    needs: bundle
-    if: always() && needs.bundle.result == 'success'
+  publish_cross_darwin_arm64:
+    name: Publish the macOS cross-build fallback
+    needs: cross_darwin_arm64
+    if: needs.cross_darwin_arm64.outputs.built == 'true'
     runs-on: ubuntu-24.04
+    concurrency:
+      group: fuzix-cross-darwin-arm64
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -594,10 +342,10 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          pattern: full-*
-          path: reports
-      - name: Publish the complete download for each host
+          name: cross-full-darwin-arm64
+          path: full
+      - name: Publish the fallback archive
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONDONTWRITEBYTECODE: 1
-        run: python3 scripts/sdk/bundle.py publish "$GITHUB_REPOSITORY" reports
+        run: python3 scripts/sdk/bundle.py publish "$GITHUB_REPOSITORY" darwin-arm64 full --cross

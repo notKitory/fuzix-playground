@@ -24,6 +24,8 @@ struct Catalog {
     latest: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
     manifests: BTreeMap<String, String>,
+    #[serde(default)]
+    revision_releases: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +36,9 @@ struct Revision {
     packages: BTreeMap<String, Package>,
     tools: BTreeMap<String, Tools>,
     source_asset: String,
+    source_release: Option<String>,
+    #[serde(skip)]
+    release: String,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +65,7 @@ impl Availability {
 struct Package {
     asset: String,
     tools: Option<Tools>,
+    release: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -142,7 +148,7 @@ impl<'a> Registry<'a> {
         let target = revision.targets.get(platform).with_context(|| {
             format!("FUZIX {commit} has no board named {platform:?}. See fuzix targets --fuzix {commit}")
         })?;
-        let release = format!("sdk-{commit}");
+        let release = &revision.release;
         let availability = target.hosts.get(host);
         if !from_source {
             let availability =
@@ -164,7 +170,7 @@ impl<'a> Registry<'a> {
             .transpose()?;
         let directory = if from_source {
             let kit = self.install(
-                &release,
+                revision.source_release.as_deref().unwrap_or(release),
                 &revision.source_asset,
                 "support/scripts/sdk/package.py",
                 Some(&commit),
@@ -176,7 +182,7 @@ impl<'a> Registry<'a> {
                 .or_else(|| revision.packages.get(host))
                 .context("The catalog has no SDK archive for this host")?;
             self.install(
-                &release,
+                package.release.as_deref().unwrap_or(release),
                 &package.asset,
                 "bin/fuzix-cc",
                 Some(&commit),
@@ -295,7 +301,7 @@ impl<'a> Registry<'a> {
         if is_commit(reference) {
             return Ok(reference.to_ascii_lowercase());
         }
-        let catalog: Catalog = self.metadata(CATALOG_RELEASE, "catalog.json", true)?;
+        let catalog = self.catalog(true)?;
         if catalog.schema != SCHEMA {
             bail!("Unsupported FUZIX catalog schema {}", catalog.schema);
         }
@@ -322,21 +328,40 @@ impl<'a> Registry<'a> {
     }
 
     fn revision(&self, commit: &str, refresh: bool) -> Result<Revision> {
-        let release = format!("sdk-{commit}");
-        let asset = self
-            .metadata::<Catalog>(CATALOG_RELEASE, "catalog.json", refresh)
+        let catalog = self
+            .catalog(refresh)
             .ok()
-            .filter(|catalog| catalog.schema == SCHEMA)
+            .filter(|catalog| catalog.schema == SCHEMA);
+        let release = catalog
+            .as_ref()
+            .and_then(|catalog| catalog.revision_releases.get(commit))
+            .cloned()
+            .unwrap_or_else(|| format!("sdk-{commit}"));
+        let asset = catalog
             .and_then(|mut catalog| catalog.manifests.remove(commit))
             .unwrap_or_else(|| "manifest.json".to_string());
-        if !valid_name(&asset) {
-            bail!("Invalid SDK manifest name in the catalog");
+        if !valid_name(&asset) || !valid_name(&release) {
+            bail!("Invalid SDK manifest location in the catalog");
         }
-        let revision: Revision = self.metadata(&release, &asset, false)?;
+        let mut revision: Revision = self.metadata(&release, &asset, false)?;
         if revision.schema != SCHEMA || revision.commit != commit {
             bail!("Invalid SDK manifest for FUZIX {commit}");
         }
+        revision.release = release;
         Ok(revision)
+    }
+
+    fn catalog(&self, refresh: bool) -> Result<Catalog> {
+        if let Some(file) =
+            self.manager
+                .bundled_file(&self.repo, CATALOG_RELEASE, "catalog.json")?
+        {
+            return serde_json::from_reader(fs::File::open(file)?)
+                .context("Invalid bundled SDK catalog");
+        }
+        let host_release = format!("{CATALOG_RELEASE}-{}", self.manager.host());
+        self.metadata(&host_release, "catalog.json", refresh)
+            .or_else(|_| self.metadata(CATALOG_RELEASE, "catalog.json", refresh))
     }
 
     fn metadata<T: DeserializeOwned>(

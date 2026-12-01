@@ -1,0 +1,166 @@
+name: Build the CLI and base FUZIX SDK
+description: Build the CLI and base FUZIX SDK on the selected host
+inputs:
+  host:
+    description: FUZIX host identifier
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+
+    - name: Install SDK build dependencies (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          automake byacc bison build-essential ca-certificates curl flex git \
+          gputils libbsd-dev libmd-dev make perl pkg-config texinfo
+        sudo update-alternatives --set yacc /usr/bin/byacc || true
+
+    - name: Install SDK build dependencies (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: brew install byacc bison flex gputils make pkg-config binutils
+
+    - name: Configure SDK build paths
+      shell: bash
+      run: |
+        sudo mkdir -p /opt/fcc/bin
+        sudo chown -R "$USER" /opt/fcc
+        if [ "${{ runner.os }}" = "macOS" ]; then
+          for path in make/libexec/gnubin bison/bin flex/bin; do
+            echo "$(brew --prefix)/opt/$path" >> "$GITHUB_PATH"
+          done
+          ln -sf "$(brew --prefix binutils)/bin/gar" /opt/fcc/bin/ar
+        fi
+        echo /opt/fcc/bin >> "$GITHUB_PATH"
+
+    - name: Build compiler and FUZIX SDK tools
+      shell: bash
+      run: |
+        set -eux
+        root="$PWD/work"
+        inputs="$GITHUB_WORKSPACE/upstream-inputs"
+        mkdir -p "$root/src/Fuzix-Bintools" "$root/src/Fuzix-Compiler-Kit" "$root/src/FUZIX"
+        tar -xzf "$inputs/Fuzix-Bintools.tar.gz" -C "$root/src/Fuzix-Bintools"
+        make -C "$root/src/Fuzix-Bintools" install
+
+        tar -xzf "$inputs/Fuzix-Compiler-Kit.tar.gz" -C "$root/src/Fuzix-Compiler-Kit"
+        if [ "$(uname -s)" = "Darwin" ]; then
+          find "$root/src/Fuzix-Compiler-Kit" -name Makefile -exec sed -i.bak 's/-lbsd//g' {} +
+          # Use a Mach-O archive for the host emulator. GNU ar is needed for FUZIX target libraries.
+          sed -i.bak 's|ar r $(LIBNAME) $(OBJS)|/usr/bin/libtool -static -o $(LIBNAME) $(OBJS)|' \
+            "$root/src/Fuzix-Compiler-Kit/test/lib65c816/src/Makefile"
+        else
+          sed -i 's/-o cpp -lbsd/-o cpp -Wl,-Bstatic -lbsd -lmd -Wl,-Bdynamic/' \
+            "$root/src/Fuzix-Compiler-Kit/Preprocessor/Makefile"
+        fi
+        make -C "$root/src/Fuzix-Compiler-Kit" bootstuff
+        make -C "$root/src/Fuzix-Compiler-Kit" install
+        ln -sf fcc /opt/fcc/bin/cc85
+        cc -O2 -include "$GITHUB_WORKSPACE/scripts/fcc-paths.h" \
+          "$root/src/Fuzix-Compiler-Kit/cc.c" -o /opt/fcc/bin/fcc-relocatable
+
+        commit=$(cat "$inputs/legacy-fuzix.commit")
+        tar -xzf "$inputs/fuzix-$commit.tar.gz" -C "$root/src/FUZIX"
+        make -C "$root/src/FUZIX/Standalone" ucp
+        make -C "$root/src/FUZIX/Library" tools/binman85 tools/liberror tools/syscall_8080
+        make -C "$root/src/FUZIX/Library/libs" -f Makefile.8080
+
+    - name: Build GNU Make for the SDK
+      shell: bash
+      run: |
+        set -eux
+        cd work
+        curl -fL --retry 3 -o make.tar.gz https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz
+        echo 'dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3  make.tar.gz' | shasum -a 256 -c
+        tar -xzf make.tar.gz
+        cd make-4.4.1
+        ./configure --disable-nls --without-guile
+        make -j2
+
+    - name: Package SDK
+      shell: bash
+      run: |
+        set -eux
+        root="$PWD/work"
+        sdk="$root/sdk"
+        arch="${{ inputs.host }}"
+        mkdir -p "$sdk/toolchain" "$sdk/fuzix/include" "$sdk/fuzix/libs" \
+          "$sdk/fuzix/tools" "$sdk/fuzix/images" artifacts/legacy
+        printf '%s\n' "$arch" > "$sdk/platform"
+        cp -a /opt/fcc/. "$sdk/toolchain/"
+        rm -f "$sdk/toolchain/bin/ar"
+        ln -sf fcc-relocatable "$sdk/toolchain/bin/fcc"
+        cp "$root/make-4.4.1/make" "$sdk/toolchain/bin/make"
+        cp -a "$root/src/FUZIX/Library/include/." "$sdk/fuzix/include/"
+        cp "$root/src/FUZIX/Library/libs/"*.a "$sdk/fuzix/libs/"
+        cp "$root/src/FUZIX/Library/libs/"*.o "$sdk/fuzix/libs/"
+        cp "$root/src/FUZIX/Library/tools/binman85" "$sdk/fuzix/tools/"
+        cp "$root/src/FUZIX/Standalone/ucp" "$sdk/fuzix/"
+        curl -fL --retry 3 -o "$sdk/fuzix/images/boot.dsk" "$FUZIX_IMAGE_BASE/boot.dsk"
+        curl -fL --retry 3 -o "$sdk/fuzix/images/hd-fuzix.dsk" "$FUZIX_IMAGE_BASE/hd-fuzix.dsk"
+
+        test -x "$sdk/toolchain/bin/fcc-relocatable"
+        test -x "$sdk/toolchain/bin/make"
+        test -x "$sdk/toolchain/bin/asz80"
+        test -x "$sdk/toolchain/bin/ldz80"
+        test -s "$sdk/toolchain/lib/z80/libz80.a"
+        test -x "$sdk/fuzix/tools/binman85"
+        test -x "$sdk/fuzix/ucp"
+        test -s "$sdk/fuzix/libs/crt0_8080.o"
+        test -n "$(ar t "$sdk/fuzix/libs/libc8080.a")"
+        test -n "$(ar t "$sdk/toolchain/lib/8080/lib8080.a")"
+        if [ "$(uname -s)" = "Linux" ]; then
+          needed="$(readelf -d "$sdk/toolchain/lib/cpp")"
+          if grep -Eq 'lib(bsd|md)\.so' <<< "$needed"; then
+            echo 'The SDK preprocessor must not depend on a system libbsd or libmd.' >&2
+            exit 1
+          fi
+        fi
+        tar -C "$sdk" -czf "artifacts/legacy/fuzix-sdk-$arch.tar.gz" platform toolchain fuzix
+
+    - name: Build and package Motorola 68k SDK
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -eux
+        root="$PWD/work"
+        sdk="$root/sdk-m68k"
+        fuzix="$root/src/FUZIX-m68k"
+        arch="${{ inputs.host }}"
+        mkdir -p "$fuzix"
+        if [ -x "$RUNNER_TEMP/m68k/bin/m68k-elf-gcc" ]; then
+          cp -a "$RUNNER_TEMP/m68k" "$sdk"
+        else
+          scripts/sdk/build-m68k "$sdk"
+        fi
+        export PATH="$sdk/bin:$PATH"
+
+        inputs="$GITHUB_WORKSPACE/upstream-inputs"
+        commit=$(cat "$inputs/legacy-fuzix.commit")
+        tar -xzf "$inputs/fuzix-$commit.tar.gz" -C "$fuzix"
+        make -C "$fuzix/Standalone" elf2aout
+        make -C "$fuzix/Library" tools/syscall_68000 tools/liberror
+        make -C "$fuzix/Library/libs" -f Makefile.68000 CC='m68k-elf-gcc -std=gnu11'
+
+        mkdir -p "$sdk/fuzix/include" "$sdk/fuzix/libs" "$sdk/fuzix/tools"
+        cp -a "$fuzix/Library/include/." "$sdk/fuzix/include/"
+        cp -L "$fuzix/Library/libs/"lib*68000.a "$fuzix/Library/libs/"crt0*68000.o "$sdk/fuzix/libs/"
+        cp "$fuzix/Library/elf2flt.ld" "$sdk/fuzix/"
+        install -m 755 "$fuzix/Standalone/elf2aout" "$sdk/fuzix/tools/elf2aout"
+        install -m 755 "$GITHUB_WORKSPACE/scripts/fuzix-m68k-cc" "$sdk/bin/fuzix-m68k-cc"
+        printf '%s\n' "$arch" > "$sdk/platform"
+        tar -C "$sdk" -czf "$GITHUB_WORKSPACE/artifacts/legacy/fuzix-sdk-m68k-$arch.tar.gz" .
+
+    - name: Build and package CLI
+      shell: bash
+      run: |
+        set -eux
+        arch="${{ inputs.host }}"
+        cargo build --release
+        mkdir -p artifacts/legacy
+        tar -C target/release -czf "artifacts/legacy/fuzix-cli-$arch.tar.gz" fuzix
+        printf '{"schema":1,"commit":"%s","generation":%s}\n' "$GITHUB_SHA" "$GITHUB_RUN_NUMBER" > "artifacts/legacy/bundle-cli-$arch.json"
