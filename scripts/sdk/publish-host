@@ -10,4 +10,4 @@ if python3 -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["legac
     python3 scripts/sdk/bundle.py legacy "$GITHUB_REPOSITORY" "$host" artifacts/legacy
 fi
 scripts/sdk/retry python3 scripts/sdk/bundle.py prepare "$GITHUB_REPOSITORY" "$host" full
-python3 scripts/sdk/bundle.py publish "$GITHUB_REPOSITORY" "$host" full
+scripts/sdk/retry python3 scripts/sdk/bundle.py publish "$GITHUB_REPOSITORY" "$host" full

@@ -157,11 +157,15 @@ def publish(repo, host, directory, cross):
         print(f"A newer bundle already exists for {host}")
         return
     add_assets(repo, release, [asset])
-    subprocess.run(["gh", "release", "upload", release, index, "--repo", repo, "--clobber"], check=True)
+    metadata = release_exists(repo, release)
+    if not metadata:
+        raise RuntimeError(f"Release {release} is not available after adding the bundle")
     label = "Linux cross-build" if cross else "native build"
     notes = f"[Download {host} ({label})](https://github.com/{repo}/releases/download/{release}/{asset.name})"
-    subprocess.run(["gh", "release", "edit", release, "--repo", repo,
-                    "--title", f"Complete FUZIX package for {host} ({label})", "--notes", notes], check=True)
+    subprocess.run(["gh", "api", "--method", "PATCH", f"repos/{repo}/releases/{metadata['id']}",
+                    "--raw-field", f"name=Complete FUZIX package for {host} ({label})",
+                    "--raw-field", f"body={notes}", "--silent"], check=True)
+    subprocess.run(["gh", "release", "upload", release, index, "--repo", repo, "--clobber"], check=True)
 
 
 def publish_legacy(repo, host, directory):

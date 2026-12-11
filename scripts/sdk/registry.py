@@ -66,13 +66,13 @@ def download_catalog(path, repo, host):
 
 
 def changes_sdk(source, parent, commit):
-    result = subprocess.run(
-        ["git", "diff", "--quiet", "--no-renames", parent, commit, "--", *SDK_PATHS],
-        cwd=source, check=False,
+    # Compare tree entries without fetching blobs from the partial clone.
+    changed = subprocess.check_output(
+        ["git", "diff-tree", "-r", "--no-commit-id", "--name-only", "--no-renames",
+         parent, commit, "--", *SDK_PATHS],
+        cwd=source,
     )
-    if result.returncode not in (0, 1):
-        result.check_returncode()
-    return result.returncode == 1
+    return bool(changed)
 
 
 def make_plan(source, previous, limit, requested=None):

@@ -55,7 +55,7 @@ jobs:
           git -C "$upstream" remote add origin "$UPSTREAM_FUZIX"
           git -C "$upstream" config remote.origin.promisor true
           git -C "$upstream" config remote.origin.partialclonefilter blob:none
-          scripts/sdk/retry git -C "$upstream" fetch --filter=blob:none --tags origin \
+          SDK_RETRY_INITIAL_DELAY=30 scripts/sdk/retry git -C "$upstream" fetch --filter=blob:none --tags origin \
             refs/heads/master:refs/remotes/origin/master
           scripts/sdk/plan-hosts "$upstream"
 
@@ -348,4 +348,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONDONTWRITEBYTECODE: 1
-        run: python3 scripts/sdk/bundle.py publish "$GITHUB_REPOSITORY" darwin-arm64 full --cross
+        run: scripts/sdk/retry python3 scripts/sdk/bundle.py publish "$GITHUB_REPOSITORY" darwin-arm64 full --cross
