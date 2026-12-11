@@ -105,7 +105,8 @@ runs:
           curl -fL --retry 3 -o packages/tiny68k/disk.img https://fuzix.org/downloads/0.4/tiny68k/emu-ide.img
           tiny68k_tools=$(mktemp -d)
           trap 'rm -rf -- "$tiny68k_tools"' EXIT
-          tar -xzf "$m68k_sdk" -C "$tiny68k_tools" ./bin/m68k-elf-as ./bin/m68k-elf-ld ./bin/m68k-elf-objcopy
+          # Binutils can install these commands as links to other SDK paths.
+          tar -xzf "$m68k_sdk" -C "$tiny68k_tools"
           "$tiny68k_tools/bin/m68k-elf-as" -m68000 scripts/sdk/tiny68k-boot.S -o "$tiny68k_tools/boot.o"
           "$tiny68k_tools/bin/m68k-elf-ld" -Ttext=0 "$tiny68k_tools/boot.o" -o "$tiny68k_tools/boot.elf"
           "$tiny68k_tools/bin/m68k-elf-objcopy" -O binary -j .text "$tiny68k_tools/boot.elf" packages/tiny68k/tiny68k.rom
