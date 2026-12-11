@@ -23,8 +23,9 @@ EXEC16 = {
     "8080": (1, 0), "8085": (1, 1), "z80": (1, 2), "ez80_z80": (1, 2),
     "6800": (2, None), "6803": (2, None), "6303": (2, None), "68hc11": (2, None),
     "6502": (3, None), "65c816": (3, None), "6809": (4, None), "r2k": (5, None),
-    "8086": (8, None),
+    "super8": (5, 0), "8086": (8, None), "8070": (10, 0),
 }
+LEGACY_EXEC16 = {"z80": (0xC3, 0x18), "6502": (0x4C,), "6809": (0x7E,)}
 LEGACY_RULE = re.compile(r"^\s*(ROOT|PLATFORM|CC|CFLAGS|ASM|AS|LINKER|LINKER_OPT|LINKER_TAIL|LIBGCCDIR|CRT0|ELF2FUZIX)\s*[:?+]?=")
 
 
@@ -38,7 +39,8 @@ def command(args, *, cwd=None, env=None):
     print(result.stdout, end="", flush=True)
     if result.returncode:
         for line in result.stdout.splitlines():
-            if "fatal error:" in line or "Unknown symbol" in line or "not found" in line:
+            if re.search(r"\berror(?:\s+\d+)?:|Unknown symbol|not found|No such file or directory|"
+                         r"Conflicting sdcc options", line, re.I):
                 raise Unavailable(line.strip())
         raise Unavailable(f"{Path(args[0]).name} exited with status {result.returncode}")
     return result.stdout
@@ -135,13 +137,23 @@ def rules_for(source, user_cpu):
     for directory in ("Target", "Applications"):
         candidate = source / directory / f"rules.{user_cpu}"
         if candidate.is_file():
-            return candidate.read_text()
+            rules = candidate.read_text()
+            if directory == "Applications" and user_cpu == "8085" and "Library/link/ld8085" in rules:
+                # The older linker scans archives in order. exit.o can pull in the earlier atexit.o.
+                rules += "\nLINKER_TAIL += -lc8085\n"
+            if user_cpu == "super8":
+                # FCC's size optimizer emits immediate-push helpers absent from libsuper8.
+                rules = rules.replace(" -Os", " -O")
+            return rules
     candidate = source / "Applications/util" / f"Makefile.{user_cpu}"
     if candidate.is_file():
         text = re.sub(r"\\\n[ \t]*", " ", candidate.read_text())
         declarations = [line for line in text.splitlines() if LEGACY_RULE.match(line)]
         variables = {LEGACY_RULE.match(line)[1] for line in declarations}
         if {"CC", "LINKER", "CRT0"} <= variables:
+            if user_cpu == "6502" and "LINKER_TAIL" not in variables:
+                # The old util Makefile put libc directly in its link recipes.
+                declarations.append("LINKER_TAIL = c6502.lib")
             return "\n".join(declarations).replace("../../Library", "$(FUZIX_ROOT)/Library") + "\n"
     return None
 
@@ -162,6 +174,9 @@ def prepare_sdcc(source, directory, env):
         '    }',
         1,
     )
+    # FUZIX 0.2 used -r to opt in. Later drivers already default to relocation.
+    patched = patched.replace("static int relocatable = 0;", "static int relocatable = 1;")
+    patched = patched.replace("_exit(0);", "_exit(127);")
     replacement = """
 #include <stdio.h>
 #include <stdlib.h>
@@ -197,6 +212,15 @@ def prepare_runtime(source, sdk, directory, runtime_cpu, env, make, mode, compil
         if (source / name).exists():
             (work / name).symlink_to(source / name)
     shutil.copytree(library, work / "Library", symlinks=True)
+    runtime_makefile = work / "Library/libs" / makefile.name
+    if runtime_cpu == "8070":
+        stub = runtime_makefile.parent / "fuzix8070/syscall.s"
+        if not stub.is_file():
+            stub.parent.mkdir(exist_ok=True)
+            shutil.copy2(HERE / "syscall-8070.s", stub)
+            runtime_makefile.write_text(runtime_makefile.read_text().replace("mkstemps.c mntent.o", "mkstemps.c mntent.c"))
+    if runtime_cpu == "super8":
+        runtime_makefile.write_text(runtime_makefile.read_text().replace(" -Os", " -O"))
     for header in ("userstructs.h", "drivewire.h"):
         exported = source / "Kernel/include" / header
         if exported.is_file():
@@ -208,15 +232,39 @@ def prepare_runtime(source, sdk, directory, runtime_cpu, env, make, mode, compil
     if mode == "sdcc-z80":
         driver = prepare_sdcc(source, work, env)
         tools = work / "Library/tools"
-        for name in ("binman", "relocbin"):
+        helpers = ["binman"]
+        if (source / "Library/tools/relocbin.c").is_file():
+            helpers.append("relocbin")
+        for name in helpers:
             if not (tools / name).is_file():
                 raise Unavailable(f"The historical SDCC runtime needs {name}")
         (work / "Library/bin").symlink_to("tools")
         profile_env["FUZIX_SDCC_ROOT"] = str(work / "Library")
         profile_env["FUZIX_CCOPTS"] = "-O2"
         help_output = subprocess.run(["sdcc", "--help"], env=env, capture_output=True, text=True)
-        if "--sdcccall" in help_output.stdout + help_output.stderr:
+        modern = "--sdcccall" in help_output.stdout + help_output.stderr
+        legacy_sdcc = HERE.parent.parent / "sdcc-abi0"
+        libdir = env.get("FUZIX_SDCC_LIBDIR")
+        if not libdir and (legacy_sdcc / "z80.lib").is_file():
+            libdir = legacy_sdcc
+        if not libdir and not modern:
+            search = command(["sdcc", "-mz80", "--print-search-dirs"], env=env)
+            libdirs = search.partition("libdir:\n")[2].partition("libpath:\n")[0].splitlines()
+            libdir = next((path for path in libdirs if path and (Path(path) / "z80.lib").is_file()), None)
+        if not libdir or not (Path(libdir) / "z80.lib").is_file():
+            raise Unavailable("Set FUZIX_SDCC_LIBDIR to the directory containing an SDCC ABI 0 z80.lib")
+        libdir = Path(libdir).resolve()
+        if b"sdcccall(1)" in (libdir / "z80.lib").read_bytes():
+            raise Unavailable(f"{libdir / 'z80.lib'} uses SDCC ABI 1, but this SDK requires ABI 0")
+        profile_env["FUZIX_SDCC_LIBDIR"] = str(libdir)
+        libclean = tools / "libclean"
+        script = libclean.read_text().replace('$(../../Kernel/tools/findsdcc $CPU)', '"$FUZIX_SDCC_LIBDIR"')
+        libclean.write_text(script.replace('$LIBZ80/$CPU.lib', '"$LIBZ80/$CPU.lib"').replace('-d $LIBZ80', '-d "$LIBZ80"'))
+        if modern:
             profile_env["FUZIX_SDCCCALL0"] = "1"
+            # Modern SDCC can fail in global CSE on the historical tzset.c with -O2 and ABI 0.
+            with runtime_makefile.open("a") as recipe:
+                recipe.write("\ntzset.rel: FUZIX_CCOPTS += -Wc,--nogcse\n")
         assignments.append(f"CC={driver} -mz80")
     elif compiler == "m68k-elf-gcc":
         # GCC 15+ defaults to C23, whereas the FUZIX library still uses old declarations.
@@ -229,10 +277,25 @@ def prepare_runtime(source, sdk, directory, runtime_cpu, env, make, mode, compil
     shutil.copytree(work / "Library/include", dest / "include", ignore_dangling_symlinks=True)
     if (library / "link").is_dir():
         shutil.copytree(library / "link", dest / "link", ignore_dangling_symlinks=True)
+    linker = dest / "link/ld8085"
+    if runtime_cpu == "8085" and linker.is_file() and not (source / "Target/rules.8085").is_file():
+        # Older FCC padded to 0x100. Current FCC writes the header at the start.
+        padded = 'dd if="$TARGET".b1 of="$TARGET" bs=256 skip=1'
+        script = linker.read_text().replace(padded, '''if [[ $(od -An -tx1 -N2 "$TARGET.b1" | tr -d '[:space:]') == a880 ]]; then
+    mv -- "$TARGET.b1" "$TARGET"
+else
+    ''' + padded + '''
+fi''')
+        linker.write_text(script)
     (dest / "libs").mkdir()
     for path in (work / "Library/libs").iterdir():
         if path.is_file() and path.suffix in (".a", ".lib", ".o", ".rel", ".cfg", ".ld", ".link"):
             shutil.copy2(path, dest / "libs" / path.name)
+    # The historic TinyGL board directory and its application linker script differ in name.
+    legacy_tgl = dest / "libs/ld65-tgl65.cfg"
+    tgl = dest / "libs/ld65-tgl6502.cfg"
+    if runtime_cpu == "6502" and legacy_tgl.is_file() and not tgl.exists():
+        tgl.symlink_to(legacy_tgl.name)
     if not any(
         path.is_file() and path.suffix in (".a", ".lib")
         for path in (dest / "libs").glob("*")
@@ -247,6 +310,11 @@ def prepare_runtime(source, sdk, directory, runtime_cpu, env, make, mode, compil
     if mode == "sdcc-z80":
         shutil.copy2(driver, dest / "tools")
         (dest / "bin").symlink_to("tools")
+        (dest / "lib").symlink_to("libs")
+        for name in ("copyright", "source.txt"):
+            notice = libdir / name
+            if notice.is_file():
+                shutil.copy2(notice, root / f"sdcc-{name}")
     (root / "Standalone").mkdir()
     converter = source / "Standalone/elf2aout"
     if converter.is_file():
@@ -254,31 +322,38 @@ def prepare_runtime(source, sdk, directory, runtime_cpu, env, make, mode, compil
     shutil.copy2(HERE / "recipe.mk", root / "recipe.mk")
 
 
-def validate_program(program, info, compiler):
+def validate_program(program, info, compiler, legacy_exec16):
     data = program.read_bytes()[:32]
     if len(data) < 16:
         raise Unavailable("The linker produced an empty or truncated executable")
     cpu = info["user_cpu"]
-    if cpu in EXEC16:
+    if legacy_exec16 and cpu in LEGACY_EXEC16:
+        if data[0] not in LEGACY_EXEC16[cpu] or data[3:7] != b"FZX1":
+            raise Unavailable(f"The executable header does not match the historical {cpu} FUZIX ABI")
+        base = data[7] << 8
+    elif cpu in EXEC16:
         architecture, features = EXEC16[cpu]
         if data[:2] not in (b"\xa8\x80", b"\x80\xa8") or data[2] != architecture:
             raise Unavailable(f"The executable header does not match the {cpu} FUZIX ABI")
         if features is not None and data[3] != features:
             raise Unavailable(f"The executable declares incompatible {cpu} CPU features")
-        loads = {
-            int(load.rstrip("uUlL"), 16) for load in info["progload"]
-            if re.fullmatch(r"0[xX][\da-fA-F]+[uUlL]*", load)
-        }
         base = data[4] << 8
-        if loads and base and loads != {base}:
-            raise Unavailable(f"Executable base {base:#06x} does not match PROGLOAD " +
-                              "/".join(f"{load:#06x}" for load in sorted(loads)))
     elif cpu == "armm0" and (data[:6] != b"\x7fELF\x01\x01" or data[18:20] != b"\x28\x00"):
         raise Unavailable("The Pico application linker did not produce a 32-bit ARM ELF")
     elif cpu == "68000" and data[:2] != b"\x03\xd0" and not (
         compiler == "m68k-uclinux-gcc" and data.startswith(b"bFLT")
     ):
         raise Unavailable("The Motorola linker did not produce a FUZIX executable")
+    else:
+        return
+
+    loads = {
+        int(load.rstrip("uUlL"), 16) for load in info["progload"]
+        if re.fullmatch(r"0[xX][\da-fA-F]+[uUlL]*", load)
+    }
+    if loads and base and loads != {base}:
+        raise Unavailable(f"Executable base {base:#06x} does not match PROGLOAD " +
+                          "/".join(f"{load:#06x}" for load in sorted(loads)))
 
 
 def uses_bundled_fcc_z80(info, availability):
@@ -313,6 +388,9 @@ def package(source, commit, host, tools, output, make, board=None, retry_from=No
         write_json(output / f"report-{host}.json", version)
         return
     build_host_helpers(source, env, make)
+    loader = source / "Kernel/syscall_exec16.c"
+    legacy_exec16 = loader.is_file() and "'F' || *p++ != 'Z' || *p++ != 'X'" in loader.read_text()
+    fcc_v04 = (source / "Library/libs/crt0_8080.s").is_file() and (source / "Library/tools/binman85.c").is_file()
 
     with tempfile.TemporaryDirectory(prefix="fuzix-sdk-", dir="/tmp") as temporary:
         work = Path(temporary)
@@ -335,10 +413,11 @@ def package(source, commit, host, tools, output, make, board=None, retry_from=No
                 if not user_cpu or not NAME.fullmatch(user_cpu):
                     raise Unavailable("The upstream platform does not declare a userspace CPU")
                 rules = rules_for(source, user_cpu)
-                fallback = user_cpu in ("8080", "z80") and not (source / "Target/rules.z80").is_file()
-                fallback = fallback and (source / "Library/libs/crt0_8080.s").is_file()
+                fallback = user_cpu in ("8080", "z80") and fcc_v04 and not (source / "Target/rules.z80").is_file()
                 fixed_0100 = all(load.lower().rstrip("ul") in ("0x100", "0x0100") for load in info["progload"])
                 old_sdcc = user_cpu == "z80" and rules is None and (source / "Library/tools/fcc.c").is_file()
+                if old_sdcc and board == "zx128":
+                    raise Unavailable("The historical ZX128 port requires its own startup code and syscall stubs")
                 if old_sdcc and (not fallback or not fixed_0100):
                     mode = "sdcc-z80"
                     runtime_cpu = "z80"
@@ -384,7 +463,7 @@ def package(source, commit, host, tools, output, make, board=None, retry_from=No
                 example = work / "hello"
                 example.unlink(missing_ok=True)
                 command([sdk / "bin/fuzix-cc", HERE.parent.parent / "hello.c", "-o", example], env=target_env)
-                validate_program(example, info, compiler)
+                validate_program(example, info, compiler, legacy_exec16)
                 bundled = tools and Path(compiler_path).is_relative_to(tools.resolve())
                 status = "bundled" if bundled else "local"
                 detail = compiler if bundled else f"Install {compiler} and its matching tools, then put them on PATH"

@@ -104,16 +104,25 @@ runs:
           snapshot="$GITHUB_WORKSPACE/upstream-inputs/fuzix-$commit.tar.gz"
           mkdir -p "$RUNNER_TEMP/source-$commit" "artifacts/versioned/$commit"
           tar -xzf "$snapshot" -C "$RUNNER_TEMP/source-$commit"
+          if [ -f "$RUNNER_TEMP/source-$commit/Library/tools/fcc.c" ]; then
+            export FUZIX_SDCC_LIBDIR="$GITHUB_WORKSPACE/upstream-inputs/sdcc-abi0"
+          else
+            unset FUZIX_SDCC_LIBDIR
+          fi
           package_options=()
           retry_manifest="$RUNNER_TEMP/repairs/$commit.json"
           if [ -f "$retry_manifest" ]; then
             package_options=(--retry-from "$retry_manifest")
-          else
+          fi
+          if [ ! -f "$retry_manifest" ] || python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); sys.exit(sys.argv[2] not in p.get("refresh_tags", []))' "plans/$SDK_HOST.json" "$commit"; then
             kit="$RUNNER_TEMP/kit-$commit"
             mkdir -p "$kit/source" "$kit/support/scripts/sdk"
             tar -xzf "$snapshot" -C "$kit/source"
-            cp scripts/sdk/{package.py,recipe.mk,fuzix-cc} "$kit/support/scripts/sdk/"
+            cp scripts/sdk/{package.py,recipe.mk,fuzix-cc,syscall-8070.s} "$kit/support/scripts/sdk/"
             cp hello.c "$kit/support/"
+            if [ -n "${FUZIX_SDCC_LIBDIR:-}" ]; then
+              cp -a "$FUZIX_SDCC_LIBDIR" "$kit/support/"
+            fi
             printf '%s\n' "$commit" > "$kit/commit"
             tar -C "$kit" -cf - commit source support | gzip -n > "artifacts/versioned/$commit/fuzix-source.tar.gz"
           fi

@@ -34,6 +34,19 @@ while IFS= read -r commit; do
         exit 1
     fi
     "$sdk_scripts/retry" git -C "$upstream" archive --format=tar.gz -o "$output/fuzix-$commit.tar.gz" "$commit"
+    if [ ! -d "$output/sdcc-abi0" ] && [ -n "$(git -C "$upstream" ls-tree "$commit" -- Library/tools/fcc.c)" ]; then
+        # SDCC 4.0 supplies the Z80 helper routines with the calling convention these tags use.
+        archive="$scratch/sdcc-libraries.deb"
+        curl -fLsS --retry 3 --max-time 60 \
+            'https://deb.debian.org/debian/pool/main/s/sdcc/sdcc-libraries_4.0.0+dfsg-2_all.deb' -o "$archive"
+        printf '%s  %s\n' fd0aae26b9d3f02461406ab0ac0e26e182a964b15cd1656dcab4cc5615b792ca "$archive" | shasum -a 256 -c
+        ar p "$archive" data.tar.xz | tar -xJf - -C "$scratch" \
+            ./usr/share/sdcc/lib/z80/z80.lib ./usr/share/doc/sdcc-libraries/copyright
+        mkdir "$output/sdcc-abi0"
+        cp "$scratch/usr/share/sdcc/lib/z80/z80.lib" "$output/sdcc-abi0/"
+        cp "$scratch/usr/share/doc/sdcc-libraries/copyright" "$output/sdcc-abi0/"
+        printf '%s\n' 'https://deb.debian.org/debian/pool/main/s/sdcc/sdcc_4.0.0+dfsg.orig.tar.xz' > "$output/sdcc-abi0/source.txt"
+    fi
 done < "$scratch/commits"
 
 for project in Fuzix-Compiler-Kit Fuzix-Bintools; do

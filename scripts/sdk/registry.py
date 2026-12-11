@@ -15,6 +15,7 @@ from package import SCHEMA, archive_directory, digest, uses_bundled_fcc_z80, wri
 CATALOG = "sdk-catalog-v1"
 HOSTS = ("darwin-arm64", "linux-amd64", "linux-arm64")
 SHA = re.compile(r"[0-9a-f]{40}")
+TAG_RECIPE_VERSION = 1
 SDK_PATHS = (
     "Kernel/platform",
     ":(glob)Kernel/platform-*/**",
@@ -101,12 +102,14 @@ def make_plan(source, previous, limit, requested=None):
     known = set(previous["processed"])
     pending_tags = list(dict.fromkeys(commit for commit in refs.values() if commit not in known))
     checked = set(previous.get("m68k_checked", []))
+    tag_recipes = previous.get("tag_recipe_versions", {})
+    refresh_tags = {commit for commit in refs.values() if tag_recipes.get(commit, 0) < TAG_RECIPE_VERSION}
     refresh_z80 = refs.get("v0.4")
     if refresh_z80 == previous.get("z80_rescan"):
         refresh_z80 = None
-    repair = refresh_z80 or next(
-        (commit for commit in (cursor, *refs.values()) if commit in known and commit not in checked), None,
-    )
+    repair = refresh_z80 or next((commit for commit in refs.values() if commit in known and commit in refresh_tags), None)
+    if not repair:
+        repair = next((commit for commit in (cursor, *refs.values()) if commit in known and commit not in checked), None)
     if requested:
         repair = valid_commit(git("rev-parse", "--verify", "--end-of-options", f"{requested}^{{commit}}"))
     branch_limit = max(1, limit - bool(pending_tags) - bool(repair))
@@ -124,6 +127,7 @@ def make_plan(source, previous, limit, requested=None):
         "master": master,
         "refs": refs,
         "refresh_z80": refresh_z80 if refresh_z80 in commits else None,
+        "refresh_tags": [commit for commit in commits if commit in refresh_tags],
         "repair": [commit for commit in commits if commit in known],
         "repair_manifests": {
             commit: previous.get("manifests", {}).get(commit, "manifest.json")
@@ -233,6 +237,19 @@ def publish_revision(repo, commit, host, reports, output, previous, refresh_z80)
     if previous:
         old_release, old_asset = previous
         manifest = reference_manifest(repo, commit, output, old_release, old_asset)
+        # A refreshed manifest can still refer to SDKs from the shared release.
+        manifest.setdefault("source_release", old_release)
+        for package in manifest["packages"].values():
+            package.setdefault("release", old_release)
+        for target in manifest["targets"].values():
+            for availability in target["hosts"].values():
+                if package := availability.get("package"):
+                    package.setdefault("release", old_release)
+        source = reports / commit / "fuzix-source.tar.gz"
+        if source.is_file():
+            source = name_by_content(source)
+            files.append(source)
+            manifest.update(source_asset=source.name, source_release=release)
     z80_ready = set()
     if refresh_z80:
         z80_ready = {
@@ -246,29 +263,30 @@ def publish_revision(repo, commit, host, reports, output, previous, refresh_z80)
         if missing := required_z80 - z80_ready:
             raise RuntimeError(f"Z80 SDK refresh failed for {host}: {', '.join(sorted(missing))}")
     if previous:
-        ready = {
-            board: info["availability"]
-            for board, info in report["targets"].items()
-            if info["availability"]["status"] in ("bundled", "local")
-            and (board in z80_ready or manifest["targets"][board]["hosts"][host]["status"] == "unavailable")
-        }
-        if not ready:
+        ready = {}
+        changed = False
+        for board, info in report["targets"].items():
+            target = manifest["targets"].setdefault(board, {"hosts": {}})
+            target.update({key: value for key, value in info.items() if key != "availability"})
+            hosts = target["hosts"]
+            old = hosts.get(host, {})
+            availability = info["availability"]
+            if old.get("status") in ("bundled", "local") and board not in z80_ready:
+                continue
+            if availability["status"] in ("bundled", "local"):
+                ready[board] = availability
+            elif availability != old:
+                hosts[host] = availability
+                changed = True
+
+        if ready:
+            supplement = name_by_content(report_asset(reports, commit, host, report))
+            files.append(supplement)
+            package = {"release": release, "asset": supplement.name, "tools": publish_tools(repo, reports, host)}
+            for board, availability in ready.items():
+                manifest["targets"][board]["hosts"][host] = {**availability, "package": package}
+        if not files and not changed:
             return old_release, old_asset
-
-        # A refreshed manifest can still refer to SDKs from the shared release.
-        manifest.setdefault("source_release", old_release)
-        for package in manifest["packages"].values():
-            package.setdefault("release", old_release)
-        for target in manifest["targets"].values():
-            for availability in target["hosts"].values():
-                if package := availability.get("package"):
-                    package.setdefault("release", old_release)
-
-        supplement = name_by_content(report_asset(reports, commit, host, report))
-        files.append(supplement)
-        package = {"release": release, "asset": supplement.name, "tools": publish_tools(repo, reports, host)}
-        for board, availability in ready.items():
-            manifest["targets"][board]["hosts"][host] = {**availability, "package": package}
     else:
         source = name_by_content(reports / commit / "fuzix-source.tar.gz")
         files.append(source)
@@ -314,6 +332,8 @@ def publish(repo, plan, catalog, reports, work, host):
     checked = set(catalog.get("m68k_checked", []))
     manifests = catalog.setdefault("manifests", {})
     releases = catalog.setdefault("revision_releases", {})
+    tag_recipes = catalog.setdefault("tag_recipe_versions", {})
+    refresh_tags = set(plan.get("refresh_tags", []))
     known = set(catalog["processed"])
     for commit in plan["build"]:
         valid_commit(commit)
@@ -326,6 +346,8 @@ def publish(repo, plan, catalog, reports, work, host):
         releases[commit] = release
         if refresh_z80:
             catalog["z80_rescan"] = commit
+        if commit in refresh_tags:
+            tag_recipes[commit] = TAG_RECIPE_VERSION
         if host_report(reports, commit, host).get("m68k_compiler"):
             checked.add(commit)
         known.add(commit)

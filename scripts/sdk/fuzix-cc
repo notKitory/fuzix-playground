@@ -108,6 +108,7 @@ ln -s "$sdk/sysroots/$runtime_cpu" "$work/sysroot"
 export USERCPU="$user_cpu" TARGET="$platform" FUZIX_ROOT="$work/sysroot"
 export FUZIX_SDK_MODE="$mode" FUZIX_SDK_PHASE="$phase" FUZIX_SDK_WORK="$work"
 object_suffix=o
+assembly_suffix=s
 if [[ $mode == sdcc-z80 ]]; then
     export FUZIX_SDCC_ROOT="$FUZIX_ROOT/Library"
     sdcc_help=$(sdcc --help 2>&1 || true)
@@ -115,6 +116,7 @@ if [[ $mode == sdcc-z80 ]]; then
         export FUZIX_SDCCCALL0=1
     fi
     object_suffix=rel
+    assembly_suffix=asm
 fi
 export FUZIX_SDK_COMPILE_OPTIONS="$work/compile.options" FUZIX_SDK_LINK_OPTIONS="$work/link.options"
 printf '%s\n' 'options=()' > "$FUZIX_SDK_COMPILE_OPTIONS"
@@ -160,7 +162,7 @@ case "$phase" in
         result="$work/program"
         default_output=a.out ;;
     -c) result="$work/input1.$object_suffix"; default_output=$(basename "${inputs[0]%.c}.o") ;;
-    -S) result="$work/input1.s"; default_output=$(basename "${inputs[0]%.c}.s") ;;
+    -S) result="$work/input1.$assembly_suffix"; default_output=$(basename "${inputs[0]%.c}.s") ;;
     -E) result="$work/preprocessed"; default_output=- ;;
 esac
 output=${output:-$default_output}

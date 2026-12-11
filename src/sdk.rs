@@ -234,9 +234,11 @@ impl<'a> Registry<'a> {
     ) -> Result<PathBuf> {
         let mut hash = DefaultHasher::new();
         (
+            kit,
             tools,
             std::env::var_os("PATH"),
             std::env::var_os("FUZIX_TOOLCHAIN_BIN"),
+            std::env::var_os("FUZIX_SDCC_LIBDIR"),
         )
             .hash(&mut hash);
         let destination = self

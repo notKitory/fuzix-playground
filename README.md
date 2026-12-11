@@ -76,6 +76,8 @@ Set `platform = "z80pack"` and `fuzix = "v0.4"` under `[target]` to save this se
 
 `bundled` means a prebuilt compiler is included, `local` means a compatible compiler must be on `PATH`, and `unavailable` includes the build failure or missing upstream recipe. Use `--from-source` to prepare the SDK on your machine with Python 3.10+, Bash, GNU Make, a host C compiler and the required cross-tools. Set `FUZIX_TOOLCHAIN_BIN` to use a specific tools directory.
 
+Historical Z80 SDKs marked `local` use SDCC. Their source kits include the Z80 library for the historical calling convention. When preparing a kit from an upstream checkout with a current SDCC, set `FUZIX_SDCC_LIBDIR` to the directory containing an ABI 0 `z80.lib`.
+
 The workflow indexes every upstream tag and builds once per commit when tags share a SHA. After the initial `master` snapshot, it updates the SDK for commits that change platform code, headers, runtimes or build rules. It records availability for each board and host and includes the published revisions in each host's complete package. `FUZIX_SDK_REPO=owner/repo` selects the registry of a fork. Versioned SDKs compile applications. `fuzix test` uses the fixed emulator images. [SDK and package workflow](.github/workflows/prebuilt.yml)
 
 Each host is published independently. A parallel Linux job cross-compiles the macOS ARM64 CLI and bundles it with the latest published Mac SDKs and emulators. The native macOS job builds and verifies those components. The CLI selects the archive with the newer SDK catalog and prefers the native archive when catalog and run number match. [macOS fallback package](https://github.com/notKitory/fuzix-sh/releases/tag/sdk-full-v1-darwin-arm64-cross)

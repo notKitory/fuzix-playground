@@ -41,7 +41,7 @@ ifeq ($(FUZIX_SDK_MODE),fcc-v04)
 	"$(ROOT)/Library/tools/binman85" program
 else ifeq ($(FUZIX_SDK_MODE),sdcc-z80)
 	@source "$$FUZIX_SDK_LINK_OPTIONS"; \
-	$(FUZIX_SDK_CC) -r $$FUZIX_SDK_OBJECTS -o program "$${options[@]}"
+	$(FUZIX_SDK_CC) $$FUZIX_SDK_OBJECTS -o program "$${options[@]}"
 else ifneq ($(strip $(ELF2FUZIX)),)
 	@set -e; source "$$FUZIX_SDK_LINK_OPTIONS"; \
 	$(LINKER) $(CRT0) $$FUZIX_SDK_OBJECTS -o program.elf $(LINKER_OPT) "$${options[@]}" $(LINKER_TAIL); \
