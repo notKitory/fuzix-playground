@@ -22,12 +22,19 @@ impl<'a> DiskManager<'a> {
     }
 
     pub fn root_image_path(&self, emulator: &str) -> PathBuf {
+        if let Some(image) = &self.config.disk.root_image {
+            return PathBuf::from(image);
+        }
         let default = match emulator {
             "cpmsim" => ".fuzix/images/cpmsim-root.dsk",
-            "v68" | "tiny68k" => ".fuzix/images/v68-root.dsk",
+            "v68" => ".fuzix/images/v68-root.dsk",
+            "tiny68k" => ".fuzix/images/tiny68k-root.dsk",
+            "rc2014" | "rcbus-z80" | "rcbus-z180" | "rcbus-6502" | "mini68k" => {
+                return PathBuf::from(".fuzix/images").join(format!("{emulator}-root.dsk"));
+            }
             _ => ".fuzix/images/hd-fuzix.dsk",
         };
-        PathBuf::from(self.config.disk.root_image.as_deref().unwrap_or(default))
+        PathBuf::from(default)
     }
 
     /// Create project images from the SDK or the selected emulator package.
@@ -109,30 +116,27 @@ impl<'a> DiskManager<'a> {
 
     fn ucp_image(&self) -> Result<PathBuf> {
         let emulator = &self.config.target.emulator;
-        if matches!(emulator.as_str(), "v68" | "tiny68k") {
-            bail!("Disk commands require a raw FUZIX filesystem image; {emulator} uses an IDE disk image");
-        }
         self.toolchain.ensure_sdk()?;
         let root = self.root_image_path(emulator);
+        let partition = ide_root_device(emulator);
         if !root.is_file() {
-            let package = if emulator == "68knano" {
-                Some(self.toolchain.ensure_emulator(emulator)?)
-            } else {
-                None
-            };
+            let package = partition.map(|_| self.toolchain.ensure_emulator(emulator)).transpose()?;
             self.ensure_images(emulator, package.as_deref())?;
         }
         let root = fs::canonicalize(root)?;
-        if emulator == "68knano" {
-            return nano_root_partition(root);
+        if let Some(partition) = partition {
+            return ide_root_partition(root, partition, emulator == "tiny68k");
         }
         Ok(root)
     }
 
     fn run_ucp(&self, image: &Path, cwd: &Path, script: &str) -> Result<String> {
         let ucp = self.toolchain.ucp_binary();
-        let mut child = Command::new(&ucp)
-            .arg(image)
+        let mut command = Command::new(&ucp);
+        if self.config.target.emulator == "tiny68k" {
+            command.arg("-b");
+        }
+        let mut child = command.arg(image)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -154,7 +158,15 @@ impl<'a> DiskManager<'a> {
     }
 }
 
-fn nano_root_partition(image: PathBuf) -> Result<PathBuf> {
+pub(crate) fn ide_root_device(emulator: &str) -> Option<u8> {
+    match emulator {
+        "68knano" | "tiny68k" | "rc2014" | "rcbus-z80" | "rcbus-z180" | "rcbus-6502" => Some(1),
+        "v68" | "mini68k" => Some(2),
+        _ => None,
+    }
+}
+
+fn ide_root_partition(image: PathBuf, partition: u8, swapped: bool) -> Result<PathBuf> {
     const SECTOR_SIZE: u64 = 512;
     let mut disk = fs::File::open(&image)?;
     let mut mbr = [0; SECTOR_SIZE as usize];
@@ -165,17 +177,23 @@ fn nano_root_partition(image: PathBuf) -> Result<PathBuf> {
         disk.read_exact(&mut mbr)?;
         ide_header_size = 2 * SECTOR_SIZE;
     }
-    // The 68K Nano boots from partition 1. ucp adds the virtual IDE header offset itself.
-    let start = u64::from(u32::from_le_bytes([mbr[454], mbr[455], mbr[456], mbr[457]]));
-    let sectors = u64::from(u32::from_le_bytes([mbr[458], mbr[459], mbr[460], mbr[461]]));
+    if swapped {
+        for word in mbr.chunks_exact_mut(2) {
+            word.swap(0, 1);
+        }
+    }
+    // ucp adds the virtual IDE header offset itself.
+    let entry = 446 + (usize::from(partition) - 1) * 16;
+    let start = u64::from(u32::from_le_bytes(mbr[entry + 8..entry + 12].try_into()?));
+    let sectors = u64::from(u32::from_le_bytes(mbr[entry + 12..entry + 16].try_into()?));
     let partition_end = ide_header_size + (start + sectors) * SECTOR_SIZE;
-    if mbr[510..] != [0x55, 0xAA] || mbr[450] == 0 || start == 0 || sectors == 0
+    if mbr[510..] != [0x55, 0xAA] || mbr[entry + 4] == 0 || start == 0 || sectors == 0
         || partition_end > disk.metadata()?.len()
     {
-        bail!("Invalid 68K Nano root partition in {}", image.display());
+        bail!("Invalid IDE root partition {partition} in {}", image.display());
     }
     if partition_end > i32::MAX as u64 {
-        bail!("68K Nano root partition exceeds ucp's offset limit");
+        bail!("IDE root partition exceeds ucp's offset limit");
     }
     let offset = start * SECTOR_SIZE;
     let mut image = image.into_os_string();

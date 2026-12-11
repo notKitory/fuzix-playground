@@ -95,6 +95,7 @@ runs:
     - name: Package upstream runtimes and check the existing example
       shell: bash
       run: |
+        refresh_z80=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("refresh_z80") or "")' "plans/$SDK_HOST.json")
         while IFS= read -r commit; do
           if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Invalid commit in plan" >&2
@@ -115,6 +116,9 @@ runs:
             cp hello.c "$kit/support/"
             printf '%s\n' "$commit" > "$kit/commit"
             tar -C "$kit" -cf - commit source support | gzip -n > "artifacts/versioned/$commit/fuzix-source.tar.gz"
+          fi
+          if [[ "$commit" == "$refresh_z80" ]]; then
+            package_options+=(--refresh-z80)
           fi
           python3 scripts/sdk/package.py "$RUNNER_TEMP/source-$commit" --commit "$commit" \
               --host "$SDK_HOST" --tools "$RUNNER_TEMP/tools" --output "artifacts/versioned/$commit" "${package_options[@]}"

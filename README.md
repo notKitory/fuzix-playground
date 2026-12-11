@@ -116,10 +116,15 @@ release = "latest"
 | --- | --- |
 | `z80` / `cpmsim` | Default target. Build C programs with FCC, copy them to the image, and run them. |
 | `8080` / `cpmsim` | Build and run programs using the Intel 8080 instruction set. |
-| `68000`, `68010`, `68020` / `68knano` | Build with the Motorola SDK, copy files to the first partition, and run programs. At `bootdev:`, enter `1`. |
-| `v68` | Experimental. The bundled image boots interactively with `b` at `>` and `2` at `bootdev:`. Automated execution remains incomplete. |
-| `tiny68k` | Experimental. The boot and development workflow is unverified. |
-| Other EmulatorKit targets | Listed for reference. The prebuilt release does not include their emulators or images. |
+| `68000`, `68010`, `68020` / `68knano` | Build with the Motorola SDK, copy files to the first partition, and run programs. In `shell`, enter `1` at `bootdev:`. |
+| `v68` | `fuzix run` boots the bundled FUZIX 0.1 image and runs its existing commands. In `shell`, enter `b` at `>` and `2` at `bootdev:`. The bundled image requires programs built for its original ABI. |
+| `tiny68k` | `fuzix run` and `fuzix test` boot the FUZIX 0.4 IDE image automatically. In `shell`, enter `1` at `bootdev:` and press Enter to keep the default date and time. |
+| `rc2014`, `rcbus-z80`, `rcbus-z180` | FUZIX 0.4 on Easy-Z80, RCBus Z80 with Zilog KIO, and SC126, respectively. `run` and `test` select disk `2` in RomWBW and partition `1` at `bootdev:`. Programs use the Z80 SDK on all three. |
+| `rcbus-6502` | FUZIX 0.4 on RCBus 6502. `test` selects the versioned SDK for `rcbus-6502` and requires cc65 on `PATH`. |
+| `mini68k` | FUZIX 0.4 from the Mini68K IDE image. Set `rom = "/path/to/mini10.3.bin"` in `[emulators]` to use your BIOS 10.3. |
+| `swt6809`, `altair8080` | Listed for reference. The prebuilt release has no compatible FUZIX images for these machines. |
+
+Get the BIOS separately for Mini68K. [Mini68K BIOS 10.3](https://github.com/danwerner21/mini68k/blob/f5c4838cd95953ff51d5a3336f2595e4035fd87a/bios/bios-10.3/mini10.3.bin)
 
 `fuzix run` and `fuzix test` return the guest command's exit status. Put CLI options before the guest command or source path.
 

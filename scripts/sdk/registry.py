@@ -10,7 +10,7 @@ import re
 import subprocess
 import tempfile
 
-from package import SCHEMA, archive_directory, digest, write_json
+from package import SCHEMA, archive_directory, digest, uses_bundled_fcc_z80, write_json
 
 CATALOG = "sdk-catalog-v1"
 HOSTS = ("darwin-arm64", "linux-amd64", "linux-arm64")
@@ -101,7 +101,12 @@ def make_plan(source, previous, limit, requested=None):
     known = set(previous["processed"])
     pending_tags = list(dict.fromkeys(commit for commit in refs.values() if commit not in known))
     checked = set(previous.get("m68k_checked", []))
-    repair = next((commit for commit in (cursor, *refs.values()) if commit in known and commit not in checked), None)
+    refresh_z80 = refs.get("v0.4")
+    if refresh_z80 == previous.get("z80_rescan"):
+        refresh_z80 = None
+    repair = refresh_z80 or next(
+        (commit for commit in (cursor, *refs.values()) if commit in known and commit not in checked), None,
+    )
     if requested:
         repair = valid_commit(git("rev-parse", "--verify", "--end-of-options", f"{requested}^{{commit}}"))
     branch_limit = max(1, limit - bool(pending_tags) - bool(repair))
@@ -118,6 +123,7 @@ def make_plan(source, previous, limit, requested=None):
         "publish": bool(commits or master or aliases_changed),
         "master": master,
         "refs": refs,
+        "refresh_z80": refresh_z80 if refresh_z80 in commits else None,
         "repair": [commit for commit in commits if commit in known],
         "repair_manifests": {
             commit: previous.get("manifests", {}).get(commit, "manifest.json")
@@ -220,18 +226,31 @@ def name_by_content(path):
     return stamped
 
 
-def publish_revision(repo, commit, host, reports, output, previous):
+def publish_revision(repo, commit, host, reports, output, previous, refresh_z80):
     report = host_report(reports, commit, host)
     release = f"sdk-{commit}-{host}"
     files = []
     if previous:
         old_release, old_asset = previous
         manifest = reference_manifest(repo, commit, output, old_release, old_asset)
+    z80_ready = set()
+    if refresh_z80:
+        z80_ready = {
+            board for board, info in report["targets"].items()
+            if uses_bundled_fcc_z80(info, info["availability"])
+        }
+        required_z80 = {"z80pack"}
+        if previous:
+            required_z80.update(board for board, info in manifest["targets"].items()
+                                if uses_bundled_fcc_z80(info, info["hosts"].get(host, {})))
+        if missing := required_z80 - z80_ready:
+            raise RuntimeError(f"Z80 SDK refresh failed for {host}: {', '.join(sorted(missing))}")
+    if previous:
         ready = {
             board: info["availability"]
             for board, info in report["targets"].items()
             if info["availability"]["status"] in ("bundled", "local")
-            and manifest["targets"][board]["hosts"][host]["status"] == "unavailable"
+            and (board in z80_ready or manifest["targets"][board]["hosts"][host]["status"] == "unavailable")
         }
         if not ready:
             return old_release, old_asset
@@ -301,9 +320,12 @@ def publish(repo, plan, catalog, reports, work, host):
         if commit in known and commit not in repairs:
             continue
         previous = revision_location(catalog, commit) if commit in repairs else None
-        release, asset = publish_revision(repo, commit, host, reports, work, previous)
+        refresh_z80 = commit == plan.get("refresh_z80")
+        release, asset = publish_revision(repo, commit, host, reports, work, previous, refresh_z80)
         manifests[commit] = asset
         releases[commit] = release
+        if refresh_z80:
+            catalog["z80_rescan"] = commit
         if host_report(reports, commit, host).get("m68k_compiler"):
             checked.add(commit)
         known.add(commit)

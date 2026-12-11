@@ -19,6 +19,7 @@ build_fcc() (
     tar -xzf "$inputs/Fuzix-Bintools.tar.gz" -C "$workspace/binutils"
     tar -xzf "$inputs/Fuzix-Compiler-Kit.tar.gz" -C "$workspace/fcc"
     export PATH="$prefix/bin:$PATH"
+    make -C "$workspace/binutils" CFLAGS='-O2 -DENABLE_RESCAN=1' ldz80
     make -C "$workspace/binutils" install
     if [[ $(uname -s) == Darwin ]]; then
         find "$workspace/fcc" -name Makefile -exec sed -i.bak 's/-lbsd//g' {} +
@@ -40,6 +41,7 @@ build_fcc() (
     ln -s fcc-relocatable "$dest/toolchain/bin/fcc"
     ln -s fcc-relocatable "$dest/toolchain/bin/cc85"
     printf 'fcc %s\nbintools %s\n' "$fcc_commit" "$bintools_commit" > "$dest/fcc-revisions"
+    touch "$dest/ldz80-rescan"
 )
 
 # Keep the bootstrap SDK out of the versioned sysroot. Its compiler is
@@ -84,6 +86,7 @@ set -e
 if (( result != 0 )); then
     echo "::warning::Could not build FCC at $fcc_commit. Trying the bootstrap compiler."
     rm -rf -- "$dest/toolchain/bin" "$dest/toolchain/lib"
+    rm -f -- "$dest/ldz80-rescan"
 fi
 copy_legacy_tools ""
 if [[ -n $m68k_prefix && -x "$m68k_prefix/bin/m68k-elf-gcc" ]]; then

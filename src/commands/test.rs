@@ -23,8 +23,11 @@ pub fn execute(
         effective_config.target.emulator = emulator;
     }
     let config = &effective_config;
+    if config.target.emulator == "v68" {
+        anyhow::bail!("The Virtual68 disk boots FUZIX 0.1, which cannot run binaries from this SDK. Use fuzix run for programs already on that disk");
+    }
     if !config.target.supports_test() {
-        anyhow::bail!("fuzix test requires 8080 or Z80 with cpmsim, or a Motorola 68k CPU with 68knano");
+        anyhow::bail!("fuzix test has no compatible SDK for {} with {}", config.target.emulator, config.target.cpu);
     }
     let src_path = source.unwrap_or_else(|| PathBuf::from(&config.project.source));
     let binary = build::execute(Some(src_path), None, None, config, toolchain)?;

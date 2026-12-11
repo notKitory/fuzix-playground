@@ -1,5 +1,5 @@
 use crate::config::FuzixConfig;
-use crate::disk::DiskManager;
+use crate::disk::{ide_root_device, DiskManager};
 use crate::toolchain::ToolchainManager;
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
@@ -29,22 +29,8 @@ impl<'a> EmulatorRunner<'a> {
         self.disk.ensure_images(emulator, Some(package))?;
         let root = fs::canonicalize(self.disk.root_image_path(emulator))?;
 
-        if emulator == "68knano" {
-            let rom_path = package.join("68knano.rom");
-            fs::copy(&rom_path, work_dir.join("68knano.rom"))
-                .with_context(|| format!("Could not load ROM: {}", rom_path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::symlink;
-                let ide_path = work_dir.join("68knano.ide");
-                let _ = fs::remove_file(&ide_path);
-                symlink(&root, &ide_path)?;
-            }
-        } else if emulator == "v68" || emulator == "tiny68k" {
-            let boot_dat = package.join("boot.dat");
-            if boot_dat.exists() {
-                fs::copy(&boot_dat, work_dir.join("boot.dat"))?;
-            }
+        if emulator == "v68" {
+            fs::copy(package.join("boot.dat"), work_dir.join("boot.dat"))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::symlink;
@@ -67,13 +53,24 @@ impl<'a> EmulatorRunner<'a> {
                 symlink(&boot, disks_dir.join("drivea.dsk"))?;
                 symlink(&root, disks_dir.join("drivei.dsk"))?;
             }
+        } else if emulator == "mini68k" {
+            let file = self.config.emulators.rom.as_deref()
+                .context("Set [emulators].rom to the Mini68K BIOS 10.3 file")?;
+            let mut rom = fs::read(file).with_context(|| format!("Could not read the Mini68K BIOS at {file}"))?;
+            if !matches!(rom.len(), 49_152 | 131_072) {
+                bail!("Mini68K requires a 48 KiB BIOS or a 128 KiB ROM");
+            }
+            rom.resize(131_072, 0xff);
+            fs::write(work_dir.join("boot.rom"), rom)?;
         }
 
         Ok(work_dir)
     }
 
     fn build_command(&self, emulator: &str, package: &Path, work_dir: &Path) -> Result<CommandBuilder> {
-        let mut cmd = CommandBuilder::new(package.join(emulator));
+        // EmulatorKit selects a board from argv[0] unless the binary is named rc2014.
+        let executable = if emulator == "rcbus-z80" { "rc2014" } else { emulator };
+        let mut cmd = CommandBuilder::new(package.join(executable));
         cmd.cwd(work_dir);
 
         if emulator == "cpmsim" {
@@ -82,7 +79,7 @@ impl<'a> EmulatorRunner<'a> {
             cmd.env("PATH", env::join_paths(std::iter::once(tools).chain(env::split_paths(&path)))?);
         }
 
-        if emulator == "68knano" {
+        if emulator == "68knano" || emulator == "tiny68k" {
             cmd.arg("-f");
             if let Some(c) = self.config.target.cpu.strip_prefix("680") {
                 match c {
@@ -91,14 +88,30 @@ impl<'a> EmulatorRunner<'a> {
                     _ => { cmd.arg("-0"); }
                 }
             }
-            if work_dir.join("68knano.rom").exists() {
-                cmd.arg("-r");
-                cmd.arg("68knano.rom");
+            cmd.arg("-r");
+            cmd.arg(package.join(format!("{emulator}.rom")));
+            cmd.arg("-i");
+            cmd.arg(fs::canonicalize(self.disk.root_image_path(emulator))?);
+        }
+
+        let board_args: &[&str] = match emulator {
+            "rc2014" => &["-f", "-m", "easyz80", "-R"],
+            "rcbus-z80" => &["-f", "-b", "-k", "-R"],
+            "rcbus-z180" => &["-f", "-m", "sc126"],
+            "rcbus-6502" => &["-f", "-1"],
+            "mini68k" => &["-0", "-f"],
+            _ => &[],
+        };
+        if !board_args.is_empty() {
+            cmd.args(board_args);
+            cmd.arg("-r");
+            if emulator == "mini68k" {
+                cmd.arg("boot.rom");
+            } else {
+                cmd.arg(package.join("boot.rom"));
             }
-            if work_dir.join("68knano.ide").exists() {
-                cmd.arg("-i");
-                cmd.arg("68knano.ide");
-            }
+            cmd.arg("-i");
+            cmd.arg(fs::canonicalize(self.disk.root_image_path(emulator))?);
         }
 
         Ok(cmd)
@@ -110,8 +123,10 @@ impl<'a> EmulatorRunner<'a> {
         let package = self.toolchain.ensure_emulator(emu_name)?;
         let work_dir = self.prepare_emulator_working_dir(emu_name, &package)?;
 
+        let exit_hint = if emu_name == "v68" { "Type 'sync' before pressing Ctrl-]" }
+            else { "Press Ctrl-] or type 'shutdown' to exit" };
         println!(
-            "{} Starting interactive session on {} (Press Ctrl-] or type 'shutdown' to exit)",
+            "{} Starting interactive session on {} ({exit_hint})",
             "==>".bright_green().bold(),
             emu_name.bold()
         );
@@ -211,11 +226,23 @@ impl<'a> EmulatorRunner<'a> {
 
         let result = (|| {
             const STATUS_MARKER: &str = "__FUZIX_EXIT__";
-            let script = format!("( {command_line} ); fuzix_status=$?; echo; echo {STATUS_MARKER}$fuzix_status");
+            // The Virtual68 disk predates the shutdown utility. Flush it before returning the status.
+            let sync = if emulator == "v68" { "sync; " } else { "" };
+            let shutdown = match emulator {
+                "v68" => "",
+                // Follow the Mini68K image's disk shutdown sequence without the init runlevel change.
+                "mini68k" => "; umount -a; remount -n / ro && halt",
+                _ => "; shutdown",
+            };
+            let script = format!("( {command_line} ); status=$?; {sync}echo; echo {STATUS_MARKER}$status{shutdown}");
+            let paced_input = matches!(emulator,
+                "68knano" | "v68" | "tiny68k" | "rc2014" | "rcbus-z80" | "rcbus-z180" | "rcbus-6502" | "mini68k");
             let start = Instant::now();
             let timeout = Duration::from_secs(self.config.target.timeout);
             let mut pending = String::new();
             let mut output = String::new();
+            let mut monitor_answered = false;
+            let mut bootdev_answered = false;
             let mut command_sent = false;
             let mut status = None;
 
@@ -242,44 +269,51 @@ impl<'a> EmulatorRunner<'a> {
                     print!("{chunk}");
                     std::io::stdout().flush()?;
                 }
-                pending.push_str(&chunk.replace('\r', ""));
+                pending.extend(chunk.chars().filter(|&ch| ch != '\r' && ch != '\0'));
 
                 if !command_sent {
                     let prompt = pending.trim_end();
-                    let response: &[u8] = if prompt.ends_with("bootdev:") {
-                        match emulator {
-                            "68knano" => b"1\r",
-                            "v68" => b"2\r",
-                            _ => b"0\r",
-                        }
+                    let response = if !bootdev_answered && prompt.ends_with("bootdev:") {
+                        bootdev_answered = true;
+                        if emulator == "mini68k" { "hda2\r".into() }
+                        else { format!("{}\r", ide_root_device(emulator).unwrap_or(0)) }
+                    } else if emulator == "mini68k" && !monitor_answered && prompt.ends_with("]:") {
+                        "\r".into()
+                    } else if emulator == "mini68k" && !monitor_answered && prompt.ends_with("-C:/>") {
+                        monitor_answered = true;
+                        "boot.cmd\r".into()
+                    } else if prompt.ends_with("Enter new date:") || prompt.ends_with("Enter new time:") {
+                        "\r".into()
                     } else if prompt.ends_with("Continue?") {
-                        b"no\r"
+                        "no\r".into()
                     } else if prompt.ends_with("login:") {
-                        b"root\r"
-                    } else if prompt.ends_with("boot:") || prompt.ends_with("Boot>") || (emulator == "v68" && prompt.ends_with('>')) {
-                        b"b\r"
-                    } else if pending.ends_with("# ") || pending.ends_with("$ ") {
-                        writer.write_all(script.as_bytes())?;
+                        "root\r".into()
+                    } else if !monitor_answered && prompt.ends_with("Boot [H=Help]:") {
+                        monitor_answered = true;
+                        "2\r".into()
+                    } else if !monitor_answered && (prompt.ends_with("boot:") || prompt.ends_with("Boot>")
+                        || (emulator == "v68" && prompt.lines().last() == Some(">"))) {
+                        monitor_answered = true;
+                        "b\r".into()
+                    } else if matches!(pending.lines().last(), Some("# " | "$ ")) {
                         command_sent = true;
-                        b"\r"
+                        format!("{script}\r")
                     } else {
                         continue;
                     };
-                    writer.write_all(response)?;
+                    write_guest_input(&mut writer, response.as_bytes(), paced_input)?;
                     pending.clear();
-                } else if let Some(code) = status {
-                    if halted(&pending) {
-                        return Ok((output, code));
-                    }
-                } else {
+                } else if status.is_none() {
                     while let Some(end) = pending.find('\n') {
                         let line = &pending[..end];
                         if let Some(code) = line.strip_prefix(STATUS_MARKER).and_then(|code| code.trim().parse::<u8>().ok()) {
-                            status = Some(code);
                             if output.ends_with('\n') {
                                 output.pop(); // Remove the separator emitted before the status.
                             }
-                            writer.write_all(b"shutdown\r")?;
+                            if emulator == "v68" {
+                                return Ok((output, code));
+                            }
+                            status = Some(code);
                             pending.drain(..=end);
                             break;
                         }
@@ -290,6 +324,11 @@ impl<'a> EmulatorRunner<'a> {
                         pending.drain(..=end);
                     }
                 }
+                if let Some(code) = status {
+                    if halted(&pending) {
+                        return Ok((output, code));
+                    }
+                }
             }
         })();
 
@@ -297,6 +336,18 @@ impl<'a> EmulatorRunner<'a> {
         let _ = child.wait();
         result
     }
+}
+
+fn write_guest_input(writer: &mut dyn Write, bytes: &[u8], paced: bool) -> std::io::Result<()> {
+    if !paced {
+        return writer.write_all(bytes);
+    }
+    // Let the emulated UART and guest terminal consume each character before sending the next.
+    for byte in bytes {
+        writer.write_all(&[*byte])?;
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
 }
 
 fn halted(output: &str) -> bool {

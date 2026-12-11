@@ -45,6 +45,8 @@ runs:
         inputs="$GITHUB_WORKSPACE/upstream-inputs"
         mkdir -p "$root/src/Fuzix-Bintools" "$root/src/Fuzix-Compiler-Kit" "$root/src/FUZIX"
         tar -xzf "$inputs/Fuzix-Bintools.tar.gz" -C "$root/src/Fuzix-Bintools"
+        # Z80 programs use the 8080 libc, whose members can introduce references to earlier members.
+        make -C "$root/src/Fuzix-Bintools" CFLAGS='-O2 -DENABLE_RESCAN=1' ldz80
         make -C "$root/src/Fuzix-Bintools" install
 
         tar -xzf "$inputs/Fuzix-Compiler-Kit.tar.gz" -C "$root/src/Fuzix-Compiler-Kit"

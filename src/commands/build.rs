@@ -12,8 +12,12 @@ pub fn execute(
     config: &FuzixConfig,
     toolchain: &ToolchainManager,
 ) -> Result<PathBuf> {
-    if let Some(platform) = &config.target.platform {
-        let default_reference = if config.target.from_source { "master" } else { "latest" };
+    let configured_platform = config.target.platform.as_deref();
+    let emulator_platform = (config.target.emulator == "rcbus-6502" && config.target.cpu == "6502")
+        .then_some("rcbus-6502");
+    if let Some(platform) = configured_platform.or(emulator_platform) {
+        let default_reference = if configured_platform.is_none() { "v0.4" }
+            else if config.target.from_source { "master" } else { "latest" };
         let revision = config.target.fuzix.as_deref().unwrap_or(default_reference);
         let source = source.unwrap_or_else(|| PathBuf::from(&config.project.source));
         return Registry::new(toolchain)?.build(

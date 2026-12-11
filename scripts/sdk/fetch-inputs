@@ -13,6 +13,7 @@ output=$(CDPATH= cd -- "$output" && pwd)
 
 if [ "$legacy" = true ]; then
     git -C "$upstream" rev-parse --verify 'refs/tags/v0.4^{commit}' > "$output/legacy-fuzix.commit"
+    bash "$sdk_scripts/fetch-emulator-inputs" "$output/emulators"
 fi
 python3 - "$plan" "$output/legacy-fuzix.commit" <<'PY' > "$scratch/commits"
 import json

@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+
+output=$1
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir -p "$output"
+
+romwbw_release=https://github.com/wwarthen/RomWBW/releases/tag/v3.2.1
+curl -fLsS --retry 3 --max-time 180 \
+    https://github.com/wwarthen/RomWBW/releases/download/v3.2.1/RomWBW-v3.2.1-Package.zip \
+    -o "$scratch/romwbw.zip"
+printf '%s  %s\n' 879daf4c22182454bc4022981a49325d301730b0d519138c855f80735dda80f0 "$scratch/romwbw.zip" | shasum -a 256 -c
+unzip -j "$scratch/romwbw.zip" 'Binary/RCZ80_easy.rom' 'Binary/RCZ80_kio.rom' 'Binary/SCZ180_sc126.rom' LICENSE -d "$output"
+printf '%s\n' "$romwbw_release" > "$output/romwbw-source.txt"
+
+curl -fLsS --retry 3 --max-time 60 \
+    https://codeload.github.com/EtchedPixels/RC2014-ROM/tar.gz/1934abcda9a010d00fdff7d5fd06c42156937f22 \
+    -o "$output/rc2014-rom.tar.gz"
+
+for board in rc2014 rcbus-z180 rcbus-6502 rbc-minim68k; do
+    curl -fLsS --retry 3 --max-time 120 "https://fuzix.org/downloads/0.4/$board/emu-ide.img" -o "$scratch/disk.img"
+    gzip -n -c "$scratch/disk.img" > "$output/$board.img.gz"
+done

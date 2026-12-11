@@ -2,6 +2,7 @@ use crate::bundle::Bundles;
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use indicatif::{ProgressBar, ProgressStyle};
+use std::cell::OnceCell;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -18,6 +19,7 @@ pub struct ToolchainManager {
     arch: &'static str,
     repo: String,
     release: String,
+    sdk_cache: OnceCell<PathBuf>,
     emulator_cache: PathBuf,
     bundles: Bundles,
 }
@@ -34,11 +36,14 @@ impl ToolchainManager {
             .join(format!("{:016x}", hash.finish()));
 
         let bundles = Bundles::new(base_dir.join("full-sdk"), arch);
-        Ok(Self { base_dir, arch, repo: repo.to_string(), release: release.to_string(), emulator_cache, bundles })
+        Ok(Self { base_dir, arch, repo: repo.to_string(), release: release.to_string(),
+            sdk_cache: OnceCell::new(), emulator_cache, bundles })
     }
 
     fn sdk_dir(&self) -> PathBuf {
-        self.base_dir.join("sdk-packages").join(self.arch).join(SDK_RELEASE)
+        self.sdk_cache.get().cloned().unwrap_or_else(|| {
+            self.base_dir.join("sdk-packages").join(self.arch).join(SDK_RELEASE)
+        })
     }
 
     pub(crate) fn host(&self) -> &str {
@@ -80,16 +85,24 @@ impl ToolchainManager {
     }
 
     pub fn ensure_sdk(&self) -> Result<()> {
-        self.bundles.ensure(SDK_REPO)?;
-        let sdk = self.sdk_dir();
+        if let Some(sdk) = self.sdk_cache.get() {
+            return self.check_sdk(sdk);
+        }
+        let asset = format!("fuzix-sdk-{}.tar.gz", self.arch);
+        let mut sdk = self.sdk_dir();
+        if let Some(archive) = self.bundled_file(SDK_REPO, SDK_RELEASE, &asset)? {
+            // A new bundle can replace the SDK without changing its release tag or asset name.
+            let mut hash = DefaultHasher::new();
+            fs::read(archive)?.hash(&mut hash);
+            sdk.set_file_name(format!("{SDK_RELEASE}-{:016x}", hash.finish()));
+        }
         if !sdk.is_dir() {
-            let asset = format!("fuzix-sdk-{}.tar.gz", self.arch);
             install_directory(&sdk, |work| {
                 self.unpack_package(SDK_REPO, SDK_RELEASE, &asset, work)?;
                 self.check_sdk(work)
             })?;
         }
-        self.check_sdk(&sdk)
+        self.check_sdk(self.sdk_cache.get_or_init(|| sdk))
     }
 
     pub fn ensure_m68k_sdk(&self) -> Result<PathBuf> {
@@ -136,11 +149,15 @@ impl ToolchainManager {
             bail!("Invalid emulator name: {name:?}");
         }
         self.bundles.ensure(&self.repo)?;
-        let directory = self.emulator_cache.join(name);
+        let directory = self.emulator_cache.join(if name == "tiny68k" { "tiny68k-v0.4" } else { name });
         let needed = match name {
             "cpmsim" => &["cpmsim", "srctools/cpmrecv", "srctools/cpmsend"][..],
             "68knano" => &["68knano", "68knano.rom", "disk.img"],
-            "v68" | "tiny68k" => &[name, "boot.dat", "disk.img"],
+            "v68" => &[name, "boot.dat", "disk.img"],
+            "tiny68k" => &[name, "tiny68k.rom", "disk.img"],
+            "rc2014" | "rcbus-z80" => &["rc2014", "boot.rom", "disk.img"],
+            "rcbus-z180" | "rcbus-6502" => &[name, "boot.rom", "disk.img"],
+            "mini68k" => &[name, "disk.img"],
             _ => &[name],
         };
         if !directory.is_dir() {

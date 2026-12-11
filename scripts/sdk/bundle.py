@@ -200,6 +200,11 @@ def required_legacy(host):
         f"fuzix-emulator-cpmsim-{host}.tar.gz",
         f"fuzix-emulator-v68-{host}.tar.gz",
         f"fuzix-emulator-68knano-{host}.tar.gz",
+        f"fuzix-emulator-rc2014-{host}.tar.gz",
+        f"fuzix-emulator-rcbus-z80-{host}.tar.gz",
+        f"fuzix-emulator-rcbus-z180-{host}.tar.gz",
+        f"fuzix-emulator-rcbus-6502-{host}.tar.gz",
+        f"fuzix-emulator-mini68k-{host}.tar.gz",
     }
 
 

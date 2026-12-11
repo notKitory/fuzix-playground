@@ -31,22 +31,22 @@ const EMULATORS: &[EmulatorInfo] = &[
     EmulatorInfo {
         name: "mini68k",
         cpu: "68000 (32-bit)",
-        description: "Mini68K SBC with CompactFlash support",
+        description: "Mini68K SBC with CompactFlash (requires BIOS 10.3)",
     },
     EmulatorInfo {
         name: "rc2014",
         cpu: "Z80 (8-bit)",
-        description: "RC2014 modular bus retrocomputer (Standard / SC108 / SC114)",
+        description: "RC2014-compatible Easy-Z80 with RomWBW",
     },
     EmulatorInfo {
         name: "rcbus-z80",
         cpu: "Z80 (8-bit)",
-        description: "RCBus standard Z80 modular board",
+        description: "RCBus Z80 with Zilog KIO and RomWBW",
     },
     EmulatorInfo {
         name: "rcbus-z180",
         cpu: "Z180 (8/16-bit)",
-        description: "RCBus Z180 high-speed enhanced Z80 board",
+        description: "SC126 configuration with Z180 and RomWBW",
     },
     EmulatorInfo {
         name: "swt6809",
@@ -72,7 +72,7 @@ pub fn execute() {
 
     for emu in EMULATORS {
         let package = match emu.name {
-            "cpmsim" | "68knano" | "v68" => "included",
+            "cpmsim" | "68knano" | "v68" | "rc2014" | "rcbus-z80" | "rcbus-z180" | "rcbus-6502" | "mini68k" => "included",
             "tiny68k" => "optional",
             _ => "not included",
         };

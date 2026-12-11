@@ -64,8 +64,9 @@ impl TargetConfig {
         let cpu = cpu.unwrap_or_else(|| {
             match emulator.as_deref() {
                 Some("68knano") => "68020",
-                Some("v68" | "tiny68k") => "68000",
-                None | Some("cpmsim") => "z80",
+                Some("v68" | "tiny68k" | "mini68k") => "68000",
+                None | Some("cpmsim" | "rc2014" | "rcbus-z80" | "rcbus-z180") => "z80",
+                Some("rcbus-6502") => "6502",
                 _ => "8080",
             }
             .to_string()
@@ -89,7 +90,10 @@ impl TargetConfig {
     pub fn supports_test(&self) -> bool {
         match self.emulator.as_str() {
             "cpmsim" => matches!(self.cpu.as_str(), "8080" | "z80"),
-            "68knano" => self.is_m68k(),
+            "rc2014" | "rcbus-z80" | "rcbus-z180" => self.cpu == "z80",
+            "rcbus-6502" => self.cpu == "6502",
+            "mini68k" => self.cpu == "68000",
+            "68knano" | "tiny68k" => self.is_m68k(),
             _ => false,
         }
     }
@@ -115,6 +119,8 @@ pub struct EmulatorConfig {
     pub repo: String,
     #[serde(default = "default_release")]
     pub release: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rom: Option<String>,
 }
 
 fn default_version() -> String {
@@ -155,6 +161,7 @@ impl Default for EmulatorConfig {
         Self {
             repo: default_repo(),
             release: default_release(),
+            rom: None,
         }
     }
 }

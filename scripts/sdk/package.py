@@ -281,7 +281,14 @@ def validate_program(program, info, compiler):
         raise Unavailable("The Motorola linker did not produce a FUZIX executable")
 
 
-def package(source, commit, host, tools, output, make, board=None, retry_from=None):
+def uses_bundled_fcc_z80(info, availability):
+    return (info.get("user_cpu") == "z80" and availability.get("status") == "bundled"
+            and availability.get("detail") == "fcc")
+
+
+def package(source, commit, host, tools, output, make, board=None, retry_from=None, refresh_z80=False):
+    if refresh_z80 and (not tools or not (tools / "ldz80-rescan").is_file()):
+        raise Unavailable("Refreshing the Z80 SDK requires FCC with archive rescanning enabled")
     version = {"schema": SCHEMA, "commit": commit, "host": host, "targets": inventory(source)}
     if not version["targets"]:
         raise ValueError("No FUZIX platform directories found")
@@ -296,11 +303,12 @@ def package(source, commit, host, tools, output, make, board=None, retry_from=No
         previous = json.loads(retry_from.read_text())
         if previous["commit"] != commit:
             raise ValueError("Retry manifest has a different FUZIX commit")
-        version["targets"] = {
-            name: info for name, info in version["targets"].items()
-            if previous["targets"].get(name, {}).get("hosts", {}).get(host, {}).get("status")
-            not in ("bundled", "local")
-        }
+        for name, info in list(version["targets"].items()):
+            availability = previous["targets"].get(name, {}).get("hosts", {}).get(host, {})
+            if availability.get("status") in ("bundled", "local") and not (
+                refresh_z80 and uses_bundled_fcc_z80(info, availability)
+            ):
+                del version["targets"][name]
     if not version["targets"]:
         write_json(output / f"report-{host}.json", version)
         return
@@ -411,6 +419,7 @@ def main():
     parser.add_argument("--board")
     parser.add_argument("--copy-source", action="store_true")
     parser.add_argument("--retry-from", type=Path)
+    parser.add_argument("--refresh-z80", action="store_true")
     args = parser.parse_args()
     if not args.commit:
         json.dump(inventory(args.source.resolve()), sys.stdout, indent=2, sort_keys=True)
@@ -422,9 +431,11 @@ def main():
         with tempfile.TemporaryDirectory(prefix="fuzix-source-", dir="/tmp") as temporary:
             source = Path(temporary) / "source"
             shutil.copytree(args.source.resolve(), source, symlinks=True)
-            package(source, args.commit, args.host, args.tools, args.output.resolve(), args.make, args.board, args.retry_from)
+            package(source, args.commit, args.host, args.tools, args.output.resolve(), args.make,
+                    args.board, args.retry_from, args.refresh_z80)
     else:
-        package(args.source.resolve(), args.commit, args.host, args.tools, args.output.resolve(), args.make, args.board, args.retry_from)
+        package(args.source.resolve(), args.commit, args.host, args.tools, args.output.resolve(), args.make,
+                args.board, args.retry_from, args.refresh_z80)
 
 
 if __name__ == "__main__":
