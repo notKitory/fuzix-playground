@@ -42,15 +42,19 @@ runs:
         scripts/sdk/retry git clone --depth 1 https://codeberg.org/EtchedPixels/Virtual68.git Virtual68
         make -C Virtual68
         scripts/sdk/retry git clone --depth 1 https://codeberg.org/EtchedPixels/EmulatorKit.git EmulatorKit
+        emulator_cppflags=${CPPFLAGS:-}
+        if [ "$(uname -s)" = Darwin ]; then
+          # The SDK puts GNU ar on PATH for FUZIX target archives. EmulatorKit builds native Mach-O objects.
+          mkdir -p "$RUNNER_TEMP/emulator-tools"
+          ln -sf /usr/bin/ar "$RUNNER_TEMP/emulator-tools/ar"
+          export PATH="$RUNNER_TEMP/emulator-tools:$PATH"
+          emulator_cppflags="$emulator_cppflags -DSOL_TCP=IPPROTO_TCP"
+        fi
         make -C EmulatorKit 68knano
         make -C EmulatorKit tiny68k || true
         # The headless PS/2 stub never calls SDL.
         sed '/^#include <SDL2\/SDL.h>$/d' EmulatorKit/ps2event_noui.c > EmulatorKit/ps2event_noui.c.tmp
         mv EmulatorKit/ps2event_noui.c.tmp EmulatorKit/ps2event_noui.c
-        emulator_cppflags=${CPPFLAGS:-}
-        if [ "$(uname -s)" = Darwin ]; then
-          emulator_cppflags="$emulator_cppflags -DSOL_TCP=IPPROTO_TCP"
-        fi
         make -C EmulatorKit CPPFLAGS="$emulator_cppflags" rc2014 rcbus-z180 rcbus-6502 mini68k
 
     - name: Package each emulator separately
