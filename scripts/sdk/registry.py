@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from urllib.parse import quote
 
 from package import SCHEMA, archive_directory, digest, uses_bundled_fcc_z80, write_json
 
@@ -57,12 +58,21 @@ def host_catalog(host):
     return f"{CATALOG}-{host}"
 
 
+def download_asset(repo, release, asset, path):
+    url = f"https://github.com/{repo}/releases/download/{quote(release, safe='')}/{quote(asset, safe='')}"
+    result = subprocess.run(["curl", "--fail", "--location", "--silent", "--show-error",
+                             "--retry", "2", "--connect-timeout", "10",
+                             "--remove-on-error", "--output", path, url])
+    if result.returncode:
+        subprocess.run(["gh", "release", "download", release, "--repo", repo,
+                        "--pattern", asset, "--output", path, "--clobber"], check=True)
+
+
 def download_catalog(path, repo, host):
     for tag in (host_catalog(host), CATALOG):
         release = release_exists(repo, tag)
         if release and any(asset["name"] == "catalog.json" for asset in release["assets"]):
-            subprocess.run(["gh", "release", "download", tag, "--repo", repo,
-                            "--pattern", "catalog.json", "--output", path], check=True)
+            download_asset(repo, tag, "catalog.json", path)
             return
 
 
@@ -110,8 +120,10 @@ def make_plan(source, previous, limit, requested=None):
     repair = refresh_z80 or next((commit for commit in refs.values() if commit in known and commit in refresh_tags), None)
     if not repair:
         repair = next((commit for commit in (cursor, *refs.values()) if commit in known and commit not in checked), None)
+    rebuild = None
     if requested:
-        repair = valid_commit(git("rev-parse", "--verify", "--end-of-options", f"{requested}^{{commit}}"))
+        rebuild = valid_commit(git("rev-parse", "--verify", "--end-of-options", f"{requested}^{{commit}}"))
+        repair = rebuild
     branch_limit = max(1, limit - bool(pending_tags) - bool(repair))
     master = pending[:branch_limit]
     commits = [commit for commit in master if commit not in known]
@@ -126,16 +138,17 @@ def make_plan(source, previous, limit, requested=None):
         "publish": bool(commits or master or aliases_changed),
         "master": master,
         "refs": refs,
-        "refresh_z80": refresh_z80 if refresh_z80 in commits else None,
+        "refresh_z80": refresh_z80 if refresh_z80 in commits and refresh_z80 != rebuild else None,
+        "rebuild": rebuild,
         "refresh_tags": [commit for commit in commits if commit in refresh_tags],
         "repair": [commit for commit in commits if commit in known],
         "repair_manifests": {
             commit: previous.get("manifests", {}).get(commit, "manifest.json")
-            for commit in commits if commit in known
+            for commit in commits if commit in known and commit != rebuild
         },
         "repair_releases": {
             commit: previous.get("revision_releases", {}).get(commit, f"sdk-{commit}")
-            for commit in commits if commit in known
+            for commit in commits if commit in known and commit != rebuild
         },
     }
 
@@ -181,8 +194,7 @@ def reference_manifest(repo, commit, directory, release, asset):
     manifest = directory / commit / asset
     if not manifest.is_file():
         manifest.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["gh", "release", "download", release, "--repo", repo,
-                        "--pattern", asset, "--output", manifest], check=True)
+        download_asset(repo, release, asset, manifest)
     data = json.loads(manifest.read_text())
     if data["schema"] != SCHEMA or data["commit"] != commit:
         raise ValueError(f"Invalid SDK manifest for {commit}")
@@ -230,7 +242,7 @@ def name_by_content(path):
     return stamped
 
 
-def publish_revision(repo, commit, host, reports, output, previous, refresh_z80):
+def publish_revision(repo, commit, host, reports, output, previous, refresh_z80, rebuild):
     report = host_report(reports, commit, host)
     release = f"sdk-{commit}-{host}"
     files = []
@@ -267,12 +279,16 @@ def publish_revision(repo, commit, host, reports, output, previous, refresh_z80)
         changed = False
         for board, info in report["targets"].items():
             target = manifest["targets"].setdefault(board, {"hosts": {}})
-            target.update({key: value for key, value in info.items() if key != "availability"})
             hosts = target["hosts"]
-            old = hosts.get(host, {})
             availability = info["availability"]
-            if old.get("status") in ("bundled", "local") and board not in z80_ready:
-                continue
+            old = hosts.get(host, {})
+            if old.get("status") == "bundled":
+                if availability["status"] != "bundled" or not (rebuild or board in z80_ready):
+                    continue
+            if old.get("status") == "local":
+                if availability["status"] not in ("bundled", "local") or not rebuild:
+                    continue
+            target.update({key: value for key, value in info.items() if key != "availability"})
             if availability["status"] in ("bundled", "local"):
                 ready[board] = availability
             elif availability != old:
@@ -339,9 +355,10 @@ def publish(repo, plan, catalog, reports, work, host):
         valid_commit(commit)
         if commit in known and commit not in repairs:
             continue
-        previous = revision_location(catalog, commit) if commit in repairs else None
+        previous = revision_location(catalog, commit) if commit in known else None
         refresh_z80 = commit == plan.get("refresh_z80")
-        release, asset = publish_revision(repo, commit, host, reports, work, previous, refresh_z80)
+        rebuild = commit == plan.get("rebuild")
+        release, asset = publish_revision(repo, commit, host, reports, work, previous, refresh_z80, rebuild)
         manifests[commit] = asset
         releases[commit] = release
         if refresh_z80:

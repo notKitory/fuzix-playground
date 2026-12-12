@@ -45,15 +45,7 @@ runs:
         ln -s "$(brew --prefix binutils)/bin/gar" "$RUNNER_TEMP/cross-bin/ar"
         echo "$RUNNER_TEMP/cross-bin" >> "$GITHUB_PATH"
 
-    - name: Cache the Motorola cross-compiler
-      id: m68k-cache
-      uses: actions/cache/restore@v4
-      with:
-        path: ${{ runner.temp }}/m68k
-        key: m68k-elf-${{ inputs.host }}-${{ hashFiles('scripts/sdk/build-m68k') }}
-
     - name: Build the Motorola cross-compiler when missing
-      id: m68k-build
       continue-on-error: true
       shell: bash
       run: |
@@ -65,13 +57,6 @@ runs:
           rm -rf -- "$RUNNER_TEMP/m68k"
           exit 1
         fi
-
-    - name: Save the working Motorola cross-compiler
-      if: steps.m68k-cache.outputs.cache-hit != 'true' && steps.m68k-build.outcome == 'success'
-      uses: actions/cache/save@v4
-      with:
-        path: ${{ runner.temp }}/m68k
-        key: ${{ steps.m68k-cache.outputs.cache-primary-key }}
 
     - name: Prepare the reusable compiler bundle
       shell: bash

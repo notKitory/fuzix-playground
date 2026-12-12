@@ -39,7 +39,8 @@ def command(args, *, cwd=None, env=None):
     print(result.stdout, end="", flush=True)
     if result.returncode:
         for line in result.stdout.splitlines():
-            if re.search(r"\berror(?:\s+\d+)?:|Unknown symbol|not found|No such file or directory|"
+            if re.search(r"\berror(?:\s+\d+)?:|Unknown symbol|undefined reference|not found|"
+                         r"No such file or directory|No rule to make target|"
                          r"Conflicting sdcc options", line, re.I):
                 raise Unavailable(line.strip())
         raise Unavailable(f"{Path(args[0]).name} exited with status {result.returncode}")
@@ -74,17 +75,18 @@ def inventory(source):
     return platforms
 
 
-def archive_directory(source, archive):
+def archive_directory(source, archive, entries=None, compresslevel=9):
     def normalize(entry):
         entry.uid = entry.gid = 0
         entry.uname = entry.gname = ""
         entry.mtime = 0
         return entry
 
-    with archive.open("wb") as output, gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as compressed:
+    with archive.open("wb") as output, gzip.GzipFile(filename="", mode="wb", fileobj=output,
+                                                     mtime=0, compresslevel=compresslevel) as compressed:
         with tarfile.open(fileobj=compressed, mode="w") as tar:
-            for item in sorted(source.iterdir()):
-                tar.add(item, arcname=item.name, filter=normalize)
+            for item in sorted(source.iterdir()) if entries is None else entries:
+                tar.add(item, arcname=item.relative_to(source), filter=normalize)
 
 
 def digest(path):
@@ -144,6 +146,9 @@ def rules_for(source, user_cpu):
             if user_cpu == "super8":
                 # FCC's size optimizer emits immediate-push helpers absent from libsuper8.
                 rules = rules.replace(" -Os", " -O")
+            if user_cpu == "armm0":
+                # FUZIX provides libc. Use GCC's own stdint.h without pulling in Newlib headers.
+                rules += "\nCFLAGS += -ffreestanding\n"
             return rules
     candidate = source / "Applications/util" / f"Makefile.{user_cpu}"
     if candidate.is_file():
@@ -269,6 +274,11 @@ def prepare_runtime(source, sdk, directory, runtime_cpu, env, make, mode, compil
     elif compiler == "m68k-elf-gcc":
         # GCC 15+ defaults to C23, whereas the FUZIX library still uses old declarations.
         assignments.append("CC=m68k-elf-gcc -std=gnu11")
+    elif runtime_cpu == "armm0" and compiler == "arm-none-eabi-gcc":
+        assignments.append("CC=arm-none-eabi-gcc -ffreestanding")
+    elif runtime_cpu == "riscv32" and compiler.startswith("riscv") and compiler.endswith("-gcc"):
+        # Older library makefiles use a different toolchain prefix from the application rules.
+        assignments.extend((f"CC={compiler}", f"AR={compiler.removesuffix('gcc')}ar"))
     command([make, "-C", work / "Library/libs", "-f", makefile.name, *assignments], env=profile_env)
 
     root = sdk / "sysroots" / runtime_cpu

@@ -89,7 +89,9 @@ impl<'a> EmulatorRunner<'a> {
                 }
             }
             cmd.arg("-r");
-            cmd.arg(package.join(format!("{emulator}.rom")));
+            cmd.arg(self.config.emulators.rom.as_ref().map(PathBuf::from)
+                .map(fs::canonicalize).transpose()?
+                .unwrap_or_else(|| package.join(format!("{emulator}.rom"))));
             cmd.arg("-i");
             cmd.arg(fs::canonicalize(self.disk.root_image_path(emulator))?);
         }
@@ -107,6 +109,8 @@ impl<'a> EmulatorRunner<'a> {
             cmd.arg("-r");
             if emulator == "mini68k" {
                 cmd.arg("boot.rom");
+            } else if let Some(rom) = &self.config.emulators.rom {
+                cmd.arg(fs::canonicalize(rom)?);
             } else {
                 cmd.arg(package.join("boot.rom"));
             }
@@ -118,8 +122,8 @@ impl<'a> EmulatorRunner<'a> {
     }
 
     /// Run an interactive shell in the emulator.
-    pub fn shell(&self, emulator_override: Option<&str>) -> Result<()> {
-        let emu_name = emulator_override.unwrap_or(&self.config.target.emulator);
+    pub fn shell(&self) -> Result<()> {
+        let emu_name = &self.config.target.emulator;
         let package = self.toolchain.ensure_emulator(emu_name)?;
         let work_dir = self.prepare_emulator_working_dir(emu_name, &package)?;
 
@@ -194,9 +198,8 @@ impl<'a> EmulatorRunner<'a> {
         &self,
         command_line: &str,
         verbose: bool,
-        emulator_override: Option<&str>,
     ) -> Result<(String, u8)> {
-        let emulator = emulator_override.unwrap_or(&self.config.target.emulator);
+        let emulator = self.config.target.emulator.as_str();
         if command_line.chars().any(char::is_control) {
             bail!("Guest commands must fit on a single terminal line");
         }

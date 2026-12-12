@@ -10,17 +10,24 @@ The CLI is available for macOS Apple Silicon and Linux x86-64/ARM64. The standar
 
 ## 📦 Installation
 
-Download `fuzix-full-<host>-<digest>.tar.gz`, extract it into a directory and run the included `./fuzix`. The archive includes the available SDK revisions, bundled compilers, source kits, emulators and disk images. Keep the extracted files beside the executable for offline use. [macOS ARM64](https://github.com/notKitory/fuzix-sh/releases/tag/sdk-full-v1-darwin-arm64) · [Linux x86-64](https://github.com/notKitory/fuzix-sh/releases/tag/sdk-full-v1-linux-amd64) · [Linux ARM64](https://github.com/notKitory/fuzix-sh/releases/tag/sdk-full-v1-linux-arm64)
+For offline use, download the main archive and every SDK archive linked in the same release description. Extract all of them into one directory and run the included `./fuzix`. The archives together contain every published revision for the host, source kits, bundled cross-tools, emulators and disk images. Where a board needs a locally installed compiler, install it before going offline. [macOS ARM64](https://github.com/notKitory/fuzix-sh/releases/tag/sdk-full-v1-darwin-arm64) · [Linux x86-64](https://github.com/notKitory/fuzix-sh/releases/tag/sdk-full-v1-linux-amd64) · [Linux ARM64](https://github.com/notKitory/fuzix-sh/releases/tag/sdk-full-v1-linux-arm64)
 
-If you install just the CLI, the first command that needs the SDK downloads the same full archive for your host and stores it under `~/.fuzix/full-sdk`. The CLI reuses the cache offline and checks the package index for updates. [Standalone CLI](https://github.com/notKitory/fuzix-sh/releases/tag/prebuilt-latest)
+The standalone CLI downloads the host catalog and the components requested by each command. For example, `targets` reads metadata, `build` fetches the selected SDK and compiler, and `test` also fetches the emulator and its media. Successfully installed components are usable offline from `~/.fuzix`. [Standalone CLI](https://github.com/notKitory/fuzix-sh/releases/tag/prebuilt-latest)
 
-### From source
+### Homebrew and source
 
 ```bash
-cargo install --path .
+brew tap notkitory/fuzix-sh https://github.com/notKitory/fuzix-sh.git
+brew install notkitory/fuzix-sh/fuzix
 ```
 
-Building the CLI from source does not require the SDK archive.
+Install from a local checkout.
+
+```bash
+cargo install --locked --path .
+```
+
+Homebrew builds the pinned source snapshot. For a new stable CLI release, update the source URL, SHA-256 and version in the formula. [Homebrew formula](Formula/fuzix.rb)
 
 ---
 
@@ -70,17 +77,20 @@ Enter `0` at `bootdev:` for `cpmsim`, or `1` for 68K Nano. Log in as `root`. Pre
 fuzix targets --fuzix v0.4
 fuzix build --fuzix v0.4 --platform z80pack hello.c
 fuzix build --fuzix v0.4 --platform z80pack --make
+fuzix test --fuzix v0.4 --platform z80pack hello.c
 ```
 
-Set `platform = "z80pack"` and `fuzix = "v0.4"` under `[target]` to save this selection. Use a full FUZIX commit hash for an exact revision. `master` selects the most recent catalogued mainline commit and `latest` selects the most recent available SDK for the board and host. The CLI prints the commit it used. The Make path supplies `CC`, `FUZIX_CC`, `FUZIX_CPU` and `FUZIX_ROOT`.
+Set `platform = "z80pack"` and `fuzix = "v0.4"` under `[target]` to save this selection. Use a full FUZIX commit hash for an exact revision. `master` selects the most recent catalogued mainline commit and `latest` selects the most recent available SDK for the board and host. The CLI prints the commit it used. The versioned Make path supplies `CC`, `FUZIX_CC`, `FUZIX_CPU` and `FUZIX_ROOT`. Put Make objects and binaries under `$(FUZIX_BUILD_DIR)` to keep them separate by board and revision.
 
 `bundled` means a prebuilt compiler is included, `local` means a compatible compiler must be on `PATH`, and `unavailable` includes the build failure or missing upstream recipe. Use `--from-source` to prepare the SDK on your machine with Python 3.10+, Bash, GNU Make, a host C compiler and the required cross-tools. Set `FUZIX_TOOLCHAIN_BIN` to use a specific tools directory.
 
 Historical Z80 SDKs marked `local` use SDCC. Their source kits include the Z80 library for the historical calling convention. When preparing a kit from an upstream checkout with a current SDCC, set `FUZIX_SDCC_LIBDIR` to the directory containing an ABI 0 `z80.lib`.
 
-The workflow indexes every upstream tag and builds once per commit when tags share a SHA. After the initial `master` snapshot, it updates the SDK for commits that change platform code, headers, runtimes or build rules. It records availability for each board and host and includes the published revisions in each host's complete package. `FUZIX_SDK_REPO=owner/repo` selects the registry of a fork. Versioned SDKs compile applications. `fuzix test` uses the fixed emulator images. [SDK and package workflow](.github/workflows/prebuilt.yml)
+The workflow indexes upstream tags and updates `master` when SDK inputs change. Run the workflow manually with `revision` to replace SDKs at an existing tag or commit. Failed boards keep their working packages. Use `refresh_native` to rebuild the base packages, Motorola compiler and emulators. `FUZIX_SDK_REPO=owner/repo` selects the registry of a fork. [SDK and package workflow](.github/workflows/prebuilt.yml)
 
-Each host is published independently. A parallel Linux job cross-compiles the macOS ARM64 CLI and bundles it with the latest published Mac SDKs and emulators. The native macOS job builds and verifies those components. The CLI selects the archive with the newer SDK catalog and prefers the native archive when catalog and run number match. [macOS fallback package](https://github.com/notKitory/fuzix-sh/releases/tag/sdk-full-v1-darwin-arm64-cross)
+Each host is published independently. A parallel Linux job cross-compiles the macOS ARM64 CLI and bundles it with the published Mac SDKs and emulators. [macOS fallback package](https://github.com/notKitory/fuzix-sh/releases/tag/sdk-full-v1-darwin-arm64-cross)
+
+With a versioned target, `test` checks that the board and revision match the boot image. The bundled test images use `v0.4`. For another revision, set `[disk].fuzix` to the tag or exact commit used to build your image and set `[disk].root_image`. For `cpmsim` also set `[disk].boot_image`, and for 68K Nano set `[emulators].rom` to the matching ROM.
 
 ---
 
@@ -129,6 +139,20 @@ release = "latest"
 Get the BIOS separately for Mini68K. [Mini68K BIOS 10.3](https://github.com/danwerner21/mini68k/blob/f5c4838cd95953ff51d5a3336f2595e4035fd87a/bios/bios-10.3/mini10.3.bin)
 
 `fuzix run` and `fuzix test` return the guest command's exit status. Put CLI options before the guest command or source path.
+
+## Migrating from the Docker wrapper
+
+The `fuzix.sh` wrapper is retired. Install the native CLI and run `fuzix init` in your project to create its configuration. Set the CPU and emulator to match your target.
+
+| Old command | Native CLI |
+| --- | --- |
+| `./fuzix.sh compile hello.c` | `fuzix build hello.c` |
+| `./fuzix.sh cp app /bin/app` | `fuzix disk cp --mode 755 app /bin/app` |
+| `./fuzix.sh make target` | `fuzix build --make target` |
+| `./fuzix.sh make-test` | Run `fuzix build --make`, `fuzix disk cp --mode 755 app /bin/app`, then `fuzix run /bin/app`. |
+| `./fuzix.sh test`, `run`, `shell` | `fuzix test`, `fuzix run`, `fuzix shell` |
+
+If your old project has files in `.fuzix-sh/images/`, back up its disks before migrating. For compatible CP/M Simulator images, set `[disk].boot_image` to the saved `boot.dsk` and `[disk].root_image` to the saved `hd-fuzix.dsk`. Set `[disk].fuzix` to their actual revision when using a versioned target.
 
 ---
 

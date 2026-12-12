@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE_NAME: &str = "fuzix.toml";
+const DEFAULT_BOOT_IMAGE: &str = ".fuzix/images/boot.dsk";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FuzixConfig {
@@ -37,6 +38,8 @@ pub struct TargetConfig {
     pub fuzix: Option<String>,
     #[serde(skip)]
     pub from_source: bool,
+    #[serde(skip)]
+    pub cpu_explicit: bool,
 }
 
 #[derive(Deserialize)]
@@ -51,7 +54,10 @@ struct TargetOptions {
 
 impl From<TargetOptions> for TargetConfig {
     fn from(options: TargetOptions) -> Self {
-        let mut target = Self::select(options.cpu, options.emulator);
+        let emulator = options.emulator.or_else(|| {
+            options.platform.as_deref().and_then(Self::emulator_for_board).map(str::to_owned)
+        });
+        let mut target = Self::select(options.cpu, emulator);
         target.timeout = options.timeout;
         target.platform = options.platform;
         target.fuzix = options.fuzix;
@@ -61,6 +67,7 @@ impl From<TargetOptions> for TargetConfig {
 
 impl TargetConfig {
     pub fn select(cpu: Option<String>, emulator: Option<String>) -> Self {
+        let cpu_explicit = cpu.is_some();
         let cpu = cpu.unwrap_or_else(|| {
             match emulator.as_deref() {
                 Some("68knano") => "68020",
@@ -74,12 +81,50 @@ impl TargetConfig {
         let emulator = emulator.unwrap_or_else(|| {
             match cpu.as_str() {
                 "68000" | "68010" | "68020" => "68knano",
+                "6502" => "rcbus-6502",
                 _ => "cpmsim",
             }
             .to_string()
         });
         Self {
-            cpu, emulator, timeout: default_timeout(), platform: None, fuzix: None, from_source: false,
+            cpu, emulator, timeout: default_timeout(), platform: None, fuzix: None, from_source: false, cpu_explicit,
+        }
+    }
+
+    pub fn select_emulator(&mut self, emulator: String) {
+        if self.emulator == emulator {
+            return;
+        }
+        self.emulator = emulator;
+        if !self.supports_test() {
+            self.cpu = Self::select(None, Some(self.emulator.clone())).cpu;
+            self.cpu_explicit = false;
+        }
+    }
+
+    pub fn image_board(&self) -> Option<&'static str> {
+        match self.emulator.as_str() {
+            "cpmsim" => Some("z80pack"),
+            "68knano" => Some("68knano"),
+            "tiny68k" => Some("tiny68k"),
+            "mini68k" => Some("rbc-minim68k"),
+            "rc2014" | "rcbus-z80" => Some("rc2014"),
+            "rcbus-z180" => Some("rcbus-z180"),
+            "rcbus-6502" => Some("rcbus-6502"),
+            _ => None,
+        }
+    }
+
+    pub fn emulator_for_board(board: &str) -> Option<&'static str> {
+        match board {
+            "z80pack" => Some("cpmsim"),
+            "rbc-minim68k" => Some("mini68k"),
+            "rc2014" => Some("rc2014"),
+            "rcbus-z180" => Some("rcbus-z180"),
+            "rcbus-6502" => Some("rcbus-6502"),
+            "68knano" => Some("68knano"),
+            "tiny68k" => Some("tiny68k"),
+            _ => None,
         }
     }
 
@@ -111,6 +156,8 @@ pub struct DiskConfig {
     pub boot_image: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuzix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,7 +183,7 @@ fn default_timeout() -> u64 {
 }
 
 fn default_boot_image() -> String {
-    ".fuzix/images/boot.dsk".to_string()
+    DEFAULT_BOOT_IMAGE.to_string()
 }
 
 fn default_repo() -> String {
@@ -147,11 +194,18 @@ fn default_release() -> String {
     "latest".to_string()
 }
 
+impl DiskConfig {
+    pub fn uses_custom_boot_image(&self) -> bool {
+        self.boot_image != DEFAULT_BOOT_IMAGE
+    }
+}
+
 impl Default for DiskConfig {
     fn default() -> Self {
         Self {
             boot_image: default_boot_image(),
             root_image: None,
+            fuzix: None,
         }
     }
 }

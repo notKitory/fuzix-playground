@@ -39,6 +39,9 @@ impl<'a> DiskManager<'a> {
 
     /// Create project images from the SDK or the selected emulator package.
     pub fn ensure_images(&self, emulator: &str, package: Option<&Path>) -> Result<()> {
+        if self.config.disk.fuzix.is_some() {
+            return self.check_custom_images(emulator);
+        }
         let boot = self.boot_image_path();
         let root = self.root_image_path(emulator);
 
@@ -52,6 +55,25 @@ impl<'a> DiskManager<'a> {
         } else if !root.is_file() {
             let package = package.context("No emulator package was provided for the disk image")?;
             copy_missing_image(&package.join("disk.img"), &root)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_custom_images(&self, emulator: &str) -> Result<()> {
+        let root = self.config.disk.root_image.as_deref().context("Set [disk].root_image when declaring [disk].fuzix")?;
+        if !Path::new(root).is_file() {
+            bail!("The configured FUZIX root image does not exist: {root}");
+        }
+        if emulator == "cpmsim" && !self.boot_image_path().is_file() {
+            bail!("A boot image for the selected FUZIX revision is required at {}", self.boot_image_path().display());
+        }
+        if matches!(emulator, "68knano" | "mini68k") && self.config.emulators.rom.is_none() {
+            bail!("Set [emulators].rom to the boot ROM required by {emulator}");
+        }
+        if let Some(rom) = &self.config.emulators.rom {
+            if emulator != "cpmsim" && !Path::new(rom).is_file() {
+                bail!("The configured ROM file does not exist: {rom}");
+            }
         }
         Ok(())
     }
@@ -116,6 +138,9 @@ impl<'a> DiskManager<'a> {
 
     fn ucp_image(&self) -> Result<PathBuf> {
         let emulator = &self.config.target.emulator;
+        if self.config.disk.fuzix.is_some() {
+            self.check_custom_images(emulator)?;
+        }
         self.toolchain.ensure_sdk()?;
         let root = self.root_image_path(emulator);
         let partition = ide_root_device(emulator);

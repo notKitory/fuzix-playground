@@ -33,10 +33,10 @@ impl<'a> Compiler<'a> {
         fs::create_dir_all(&out_dir)?;
 
         let final_out = output.unwrap_or_else(|| out_dir.join(file_stem));
-        let build_dir = PathBuf::from(".fuzix").join("build").join(file_stem);
+        let cpu = &self.config.target.cpu;
+        let build_dir = PathBuf::from(".fuzix").join("build").join(cpu).join(file_stem);
         fs::create_dir_all(&build_dir)?;
 
-        let cpu = &self.config.target.cpu;
         println!(
             "{} Compiling {} for CPU {}",
             "==>".cyan().bold(),
@@ -203,7 +203,9 @@ impl<'a> Compiler<'a> {
             .into_iter().map(Path::to_path_buf).chain(env::split_paths(&inherited_path)))?;
 
         let mut cmd = Command::new(bin.join("make"));
+        let build_dir = env::current_dir()?.join(".fuzix/build").join(cpu);
         cmd.env("FUZIX_ROOT", &fuzix_root)
+            .env("FUZIX_BUILD_DIR", build_dir)
             .env("PATH", path)
             .env("FUZIX_FCC_BIN", bin)
             .env("FUZIX_FCC_LIB", toolchain.join("lib"))

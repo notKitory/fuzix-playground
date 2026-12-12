@@ -21,6 +21,21 @@ runs:
         print("versioned=" + str(bool(plan["build"])).lower())
         print("legacy=" + str(plan["legacy"]).lower())
         PY
+    - name: Restore the Motorola cross-compiler
+      if: env.FUZIX_REFRESH_NATIVE != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/m68k
+        key: m68k-elf-${{ inputs.host }}-${{ hashFiles('scripts/sdk/build-m68k') }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: m68k-elf-${{ inputs.host }}-${{ hashFiles('scripts/sdk/build-m68k') }}-
+    - name: Check the restored compiler
+      id: restored_m68k
+      shell: bash
+      run: |
+        compiler="$RUNNER_TEMP/m68k/bin/m68k-elf-gcc"
+        if [[ -x "$compiler" && -f "$("$compiler" -print-libgcc-file-name)" ]]; then
+          echo "usable=true" >> "$GITHUB_OUTPUT"
+        fi
     - uses: ./.github/actions/versioned-sdk
       if: steps.work.outputs.versioned == 'true'
       with:
@@ -31,9 +46,22 @@ runs:
       if: steps.work.outputs.legacy == 'true'
       with:
         host: ${{ inputs.host }}
-      env:
-        FUZIX_IMAGE_BASE: https://fuzix.org/downloads/0.4/z80pack
     - uses: ./.github/actions/emulators
       if: steps.work.outputs.legacy == 'true'
       with:
         host: ${{ inputs.host }}
+    - name: Check the rebuilt compiler
+      if: steps.restored_m68k.outputs.usable != 'true'
+      id: rebuilt_m68k
+      shell: bash
+      run: |
+        compiler="$RUNNER_TEMP/m68k/bin/m68k-elf-gcc"
+        if [[ -x "$compiler" && -f "$("$compiler" -print-libgcc-file-name)" ]]; then
+          echo "usable=true" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Save the working Motorola cross-compiler
+      if: steps.rebuilt_m68k.outputs.usable == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/m68k
+        key: m68k-elf-${{ inputs.host }}-${{ hashFiles('scripts/sdk/build-m68k') }}-${{ github.run_id }}-${{ github.run_attempt }}

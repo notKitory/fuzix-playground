@@ -18,7 +18,25 @@ curl -fLsS --retry 3 --max-time 60 \
     https://codeload.github.com/EtchedPixels/RC2014-ROM/tar.gz/1934abcda9a010d00fdff7d5fd06c42156937f22 \
     -o "$output/rc2014-rom.tar.gz"
 
-for board in rc2014 rcbus-z180 rcbus-6502 rbc-minim68k; do
-    curl -fLsS --retry 3 --max-time 120 "https://fuzix.org/downloads/0.4/$board/emu-ide.img" -o "$scratch/disk.img"
+download_media() {
+    curl -fLsS --retry 3 --max-time 120 "https://fuzix.org/downloads/$1" -o "$2"
+    printf '%s  %s\n' "$3" "$2" | shasum -a 256 -c
+}
+
+download_media v68.tar.gz "$output/v68-media.tar.gz" da0db98943a423a911c8e6ecffae99315c96ff135649cd74c075032244e6e832
+download_media 0.4/68knano/fuzix.rom "$output/68knano.rom" 5781cbe39d4749958c0010d9ad71f51e86f6340dad3f3e4a16eba8ce9eed1b52
+download_media 0.4/z80pack/boot.dsk "$output/z80pack-boot.dsk" 8ab19da6cf173d7e240bd722322aa81c21f0d39681b4122a54822f655c314ffc
+download_media 0.4/z80pack/hd-fuzix.dsk "$scratch/z80pack-root.dsk" dcfd47ff7cd7b3cbe32cf094a088c86e5289fe91a99e8ff48e20c196854b172d
+gzip -n -c "$scratch/z80pack-root.dsk" > "$output/z80pack-root.dsk.gz"
+
+while read -r board checksum; do
+    download_media "0.4/$board/emu-ide.img" "$scratch/disk.img" "$checksum"
     gzip -n -c "$scratch/disk.img" > "$output/$board.img.gz"
-done
+done <<'DISKS'
+rc2014 91b25cfc86e9ace4f7cfc92459aec0246ec1de19e1dd430dc2b4bdc02d5544fb
+rcbus-z180 f29bb0e8794d9c3be7236037e1f05ce338fd933f2c621bdfa0b3af015691ecc4
+rcbus-6502 127a2d939dfab0bd938900ee14c539ad3ab894a1b5a8b5b4803d7aacbca1eea8
+rbc-minim68k ba69830f2a7eb7b03dad4db07cbb2303105236bed500a976bfe877896934e2bd
+68knano 07867b100c019b5634033cea715749ddb24a02f9b454fd8a24d8a71d418a8345
+tiny68k 5a3d8b090c962ddc9a092fd26f1149fb799d511fd75bba4136d006ea8d3d8919
+DISKS

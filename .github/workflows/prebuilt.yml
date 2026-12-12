@@ -9,11 +9,16 @@ on:
       - 'scripts/**'
       - 'src/**'
       - 'Cargo.toml'
+      - 'Cargo.lock'
   workflow_dispatch:
     inputs:
       revision:
         description: Optional FUZIX tag or commit to build again
         type: string
+      refresh_native:
+        description: Rebuild the base SDK, Motorola compiler and emulators
+        type: boolean
+        default: false
   schedule:
     - cron: "29 * * * *"
     - cron: "17 3 * * 1"
@@ -24,6 +29,7 @@ permissions:
 
 env:
   UPSTREAM_FUZIX: https://codeberg.org/EtchedPixels/FUZIX.git
+  FUZIX_REFRESH_NATIVE: ${{ inputs.refresh_native == true }}
 
 jobs:
   plan:
@@ -48,7 +54,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PYTHONDONTWRITEBYTECODE: 1
           REQUESTED_REVISION: ${{ inputs.revision }}
-          REFRESH_LEGACY: ${{ github.event_name == 'push' || github.event.schedule == '17 3 * * 1' || (github.event_name == 'workflow_dispatch' && inputs.revision == '') }}
+          REFRESH_LEGACY: ${{ inputs.refresh_native == true || github.event_name == 'push' || github.event.schedule == '17 3 * * 1' || (github.event_name == 'workflow_dispatch' && inputs.revision == '') }}
         run: |
           upstream="$RUNNER_TEMP/upstream"
           git init --quiet "$upstream"
@@ -294,7 +300,7 @@ jobs:
           docker run --rm --entrypoint /bin/sh -e MACOSX_DEPLOYMENT_TARGET=11.0 \
             -v "$GITHUB_WORKSPACE:/io" -w /io "$CROSS_IMAGE" -ec '
               rustup target add aarch64-apple-darwin
-              cargo zigbuild --release --target aarch64-apple-darwin
+              cargo zigbuild --locked --release --target aarch64-apple-darwin
             '
           mkdir -p cross-cli
           install -m 755 target/aarch64-apple-darwin/release/fuzix cross-cli/fuzix

@@ -59,7 +59,6 @@ dkms.conf
 .fuzix-sh/
 .fuzix/
 target/
-Cargo.lock
 
 # Fuzix / emulator disk images and generated binary formats.
 *.dsk

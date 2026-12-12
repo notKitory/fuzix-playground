@@ -8,7 +8,6 @@ pub fn execute(
     command: String,
     args: Vec<String>,
     verbose: bool,
-    emulator_override: Option<String>,
     config: &FuzixConfig,
     toolchain: &ToolchainManager,
 ) -> Result<u8> {
@@ -21,7 +20,7 @@ pub fn execute(
         full_command.push_str(&quote_argument(&arg));
     }
 
-    let (output, status) = runner.run_command(&full_command, verbose, emulator_override.as_deref())?;
+    let (output, status) = runner.run_command(&full_command, verbose)?;
 
     if !verbose && !output.is_empty() {
         print!("{output}");

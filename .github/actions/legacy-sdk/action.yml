@@ -88,6 +88,7 @@ runs:
       run: |
         set -eux
         root="$PWD/work"
+        inputs="$GITHUB_WORKSPACE/upstream-inputs/emulators"
         sdk="$root/sdk"
         arch="${{ inputs.host }}"
         mkdir -p "$sdk/toolchain" "$sdk/fuzix/include" "$sdk/fuzix/libs" \
@@ -102,8 +103,8 @@ runs:
         cp "$root/src/FUZIX/Library/libs/"*.o "$sdk/fuzix/libs/"
         cp "$root/src/FUZIX/Library/tools/binman85" "$sdk/fuzix/tools/"
         cp "$root/src/FUZIX/Standalone/ucp" "$sdk/fuzix/"
-        curl -fL --retry 3 -o "$sdk/fuzix/images/boot.dsk" "$FUZIX_IMAGE_BASE/boot.dsk"
-        curl -fL --retry 3 -o "$sdk/fuzix/images/hd-fuzix.dsk" "$FUZIX_IMAGE_BASE/hd-fuzix.dsk"
+        cp "$inputs/z80pack-boot.dsk" "$sdk/fuzix/images/boot.dsk"
+        gzip -dc "$inputs/z80pack-root.dsk.gz" > "$sdk/fuzix/images/hd-fuzix.dsk"
 
         test -x "$sdk/toolchain/bin/fcc-relocatable"
         test -x "$sdk/toolchain/bin/make"
@@ -134,11 +135,11 @@ runs:
         fuzix="$root/src/FUZIX-m68k"
         arch="${{ inputs.host }}"
         mkdir -p "$fuzix"
-        if [ -x "$RUNNER_TEMP/m68k/bin/m68k-elf-gcc" ]; then
-          cp -a "$RUNNER_TEMP/m68k" "$sdk"
-        else
-          scripts/sdk/build-m68k "$sdk"
+        compiler="$RUNNER_TEMP/m68k/bin/m68k-elf-gcc"
+        if [[ ! -x "$compiler" || ! -f "$("$compiler" -print-libgcc-file-name)" ]]; then
+          scripts/sdk/build-m68k "$RUNNER_TEMP/m68k"
         fi
+        cp -a "$RUNNER_TEMP/m68k" "$sdk"
         export PATH="$sdk/bin:$PATH"
 
         inputs="$GITHUB_WORKSPACE/upstream-inputs"
@@ -162,7 +163,7 @@ runs:
       run: |
         set -eux
         arch="${{ inputs.host }}"
-        cargo build --release
+        cargo build --locked --release
         mkdir -p artifacts/legacy
         tar -C target/release -czf "artifacts/legacy/fuzix-cli-$arch.tar.gz" fuzix
         printf '{"schema":1,"commit":"%s","generation":%s}\n' "$GITHUB_SHA" "$GITHUB_RUN_NUMBER" > "artifacts/legacy/bundle-cli-$arch.json"

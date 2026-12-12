@@ -4,6 +4,7 @@ use crate::toolchain::{
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use serde::{de::DeserializeOwned, Deserialize};
+use std::cell::OnceCell;
 use std::collections::{hash_map::DefaultHasher, BTreeMap};
 use std::ffi::OsStr;
 use std::fs;
@@ -78,6 +79,7 @@ pub struct Registry<'a> {
     manager: &'a ToolchainManager,
     repo: String,
     cache: PathBuf,
+    catalog: OnceCell<Catalog>,
 }
 
 impl<'a> Registry<'a> {
@@ -94,6 +96,7 @@ impl<'a> Registry<'a> {
             manager,
             repo,
             cache,
+            catalog: OnceCell::new(),
         })
     }
 
@@ -104,7 +107,7 @@ impl<'a> Registry<'a> {
             reference
         };
         let commit = self.resolve(reference, None)?;
-        let revision = self.revision(&commit, is_commit(reference))?;
+        let revision = self.revision(&commit)?;
         println!("FUZIX {commit} on {}", self.manager.host());
         for (name, target) in &revision.targets {
             let cpu = target.cpu.as_deref().unwrap_or("?");
@@ -128,26 +131,23 @@ impl<'a> Registry<'a> {
         output: Option<PathBuf>,
         make_targets: Option<Vec<String>>,
         from_source: bool,
+        cpu: Option<&str>,
     ) -> Result<PathBuf> {
         if !valid_name(platform) {
             bail!("Invalid FUZIX board {platform:?}");
         }
         let commit = self.resolve(reference, Some(platform))?;
         let host = self.manager.host();
-        let revision = self.revision(&commit, false)?;
-        let cached_ready = revision
-            .targets
-            .get(platform)
-            .and_then(|target| target.hosts.get(host))
-            .is_some_and(Availability::usable);
-        let revision = if from_source || !cached_ready {
-            self.revision(&commit, true)?
-        } else {
-            revision
-        };
+        let revision = self.revision(&commit)?;
         let target = revision.targets.get(platform).with_context(|| {
             format!("FUZIX {commit} has no board named {platform:?}. See fuzix targets --fuzix {commit}")
         })?;
+        if let (Some(cpu), Some(user_cpu)) = (cpu, target.user_cpu.as_deref()) {
+            let compatible_m68k = user_cpu == "68000" && matches!(cpu, "68010" | "68020");
+            if cpu != user_cpu && !compatible_m68k {
+                bail!("FUZIX board {platform} at {commit} uses {user_cpu} for applications, but target.cpu is {cpu}");
+            }
+        }
         let release = &revision.release;
         let availability = target.hosts.get(host);
         if !from_source {
@@ -198,7 +198,8 @@ impl<'a> Registry<'a> {
         }
         eprintln!("FUZIX {commit} · {platform} · {host}");
         if let Some(targets) = make_targets {
-            command.arg("--fuzix-make").args(&targets);
+            let build_dir = std::env::current_dir()?.join(".fuzix/build").join(&commit).join(platform);
+            command.env("FUZIX_BUILD_DIR", build_dir).arg("--fuzix-make").args(&targets);
             run(command)?;
             return Ok(PathBuf::from(
                 targets.first().map(String::as_str).unwrap_or("app"),
@@ -299,14 +300,11 @@ impl<'a> Registry<'a> {
         Ok(destination)
     }
 
-    fn resolve(&self, reference: &str, platform: Option<&str>) -> Result<String> {
+    pub(crate) fn resolve(&self, reference: &str, platform: Option<&str>) -> Result<String> {
         if is_commit(reference) {
             return Ok(reference.to_ascii_lowercase());
         }
-        let catalog = self.catalog(true)?;
-        if catalog.schema != SCHEMA {
-            bail!("Unsupported FUZIX catalog schema {}", catalog.schema);
-        }
+        let catalog = self.catalog()?;
         if reference == "latest" {
             if let Some(commit) = platform
                 .and_then(|platform| catalog.latest.get(platform))
@@ -329,18 +327,15 @@ impl<'a> Registry<'a> {
             .and_then(|commit| checked_commit(commit))
     }
 
-    fn revision(&self, commit: &str, refresh: bool) -> Result<Revision> {
-        let catalog = self
-            .catalog(refresh)
-            .ok()
-            .filter(|catalog| catalog.schema == SCHEMA);
+    fn revision(&self, commit: &str) -> Result<Revision> {
+        let catalog = self.catalog().ok();
         let release = catalog
-            .as_ref()
             .and_then(|catalog| catalog.revision_releases.get(commit))
             .cloned()
             .unwrap_or_else(|| format!("sdk-{commit}"));
         let asset = catalog
-            .and_then(|mut catalog| catalog.manifests.remove(commit))
+            .and_then(|catalog| catalog.manifests.get(commit))
+            .cloned()
             .unwrap_or_else(|| "manifest.json".to_string());
         if !valid_name(&asset) || !valid_name(&release) {
             bail!("Invalid SDK manifest location in the catalog");
@@ -353,17 +348,21 @@ impl<'a> Registry<'a> {
         Ok(revision)
     }
 
-    fn catalog(&self, refresh: bool) -> Result<Catalog> {
-        if let Some(file) =
-            self.manager
-                .bundled_file(&self.repo, CATALOG_RELEASE, "catalog.json")?
-        {
-            return serde_json::from_reader(fs::File::open(file)?)
-                .context("Invalid bundled SDK catalog");
+    fn catalog(&self) -> Result<&Catalog> {
+        if let Some(catalog) = self.catalog.get() {
+            return Ok(catalog);
         }
-        let host_release = format!("{CATALOG_RELEASE}-{}", self.manager.host());
-        self.metadata(&host_release, "catalog.json", refresh)
-            .or_else(|_| self.metadata(CATALOG_RELEASE, "catalog.json", refresh))
+        let catalog: Catalog = if let Some(file) = self.manager.adjacent_file(&self.repo, CATALOG_RELEASE, "catalog.json") {
+            serde_json::from_reader(fs::File::open(file)?).context("Invalid bundled SDK catalog")?
+        } else {
+            let host_release = format!("{CATALOG_RELEASE}-{}", self.manager.host());
+            self.metadata(&host_release, "catalog.json", true)
+                .or_else(|_| self.metadata(CATALOG_RELEASE, "catalog.json", true))?
+        };
+        if catalog.schema != SCHEMA {
+            bail!("Unsupported FUZIX catalog schema {}", catalog.schema);
+        }
+        Ok(self.catalog.get_or_init(|| catalog))
     }
 
     fn metadata<T: DeserializeOwned>(
@@ -372,16 +371,13 @@ impl<'a> Registry<'a> {
         asset: &str,
         refresh: bool,
     ) -> Result<T> {
-        if let Some(file) = self.manager.bundled_file(&self.repo, release, asset)? {
-            return serde_json::from_reader(fs::File::open(file)?)
-                .with_context(|| format!("Invalid bundled metadata {release}/{asset}"));
-        }
+        let bundled = self.manager.bundled_file(&self.repo, release, asset);
         let cached = self.cache.join(release).join(asset);
+        let read_saved = || [Some(cached.as_path()), bundled.as_deref()].into_iter().flatten()
+            .find_map(|path| serde_json::from_reader(fs::File::open(path).ok()?).ok());
         if !refresh {
-            if let Ok(file) = fs::File::open(&cached) {
-                if let Ok(value) = serde_json::from_reader(file) {
-                    return Ok(value);
-                }
+            if let Some(value) = read_saved() {
+                return Ok(value);
             }
         }
         match asset_request(&self.repo, release, asset)
@@ -400,14 +396,8 @@ impl<'a> Registry<'a> {
                 Ok(decoded)
             }
             Err(error) => {
-                if matches!(
-                    &error,
-                    ureq::Error::Transport(_) | ureq::Error::Status(500..=599, _)
-                ) || (refresh && matches!(&error, ureq::Error::Status(404, _)))
-                {
-                    if let Ok(file) = fs::File::open(&cached) {
-                        return serde_json::from_reader(file).context("Invalid cached SDK catalog");
-                    }
+                if let Some(value) = read_saved() {
+                    return Ok(value);
                 }
                 Err(error).with_context(|| {
                     format!("Could not fetch {release}/{asset} from {}", self.repo)

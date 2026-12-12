@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble and publish one complete FUZIX download per host."""
+"""Assemble and publish the complete offline FUZIX kit per host."""
 
 import argparse
 import json
@@ -11,23 +11,19 @@ import tarfile
 import tempfile
 
 from package import SCHEMA, archive_directory, digest, write_json
-from registry import HOSTS, catalog_from, add_assets, download_catalog, host_catalog, release_exists, revision_location, valid_commit
+from registry import HOSTS, catalog_from, add_assets, download_asset, download_catalog, host_catalog, release_exists, revision_location, valid_commit
 
 BUNDLE_RELEASE = "sdk-full-v1"
 LEGACY_RELEASE = "prebuilt-latest"
+RELEASE_ASSET_LIMIT = 2_147_483_648
+ARCHIVE_TARGET = RELEASE_ASSET_LIMIT * 4 // 5
 
 
 def download(repo, release, names, directory):
     directory.mkdir(parents=True, exist_ok=True)
-    missing = sorted(set(names) - {entry.name for entry in directory.iterdir()})
-    if missing:
-        command = ["gh", "release", "download", release, "--repo", repo, "--dir", directory]
-        for name in missing:
-            command.extend(["--pattern", name])
-        subprocess.run(command, check=True)
-    for name in names:
+    for name in sorted(set(names)):
         if not (directory / name).is_file():
-            raise ValueError(f"Missing bundle component {release}/{name}")
+            download_asset(repo, release, name, directory / name)
 
 
 def add_revision(repo, host, releases, commit, release, manifest_asset):
@@ -74,10 +70,20 @@ def add_legacy(repo, host, root, releases, cli_override):
     legacy = releases / LEGACY_RELEASE
     if not needed <= available:
         raise RuntimeError(f"The release lacks the bundle-capable CLI or base SDK for {host}")
-    download(repo, LEGACY_RELEASE, [*needed, *(optional & available)], legacy)
+    assets = needed | (optional & available)
+    if marker in available:
+        download(repo, LEGACY_RELEASE, [marker], legacy)
+        checksums = json.loads((legacy / marker).read_text()).get("assets", {})
+    else:
+        checksums = {}
+    download(repo, LEGACY_RELEASE, assets, legacy)
+    for name in sorted(assets & checksums.keys()):
+        if digest(legacy / name) != checksums[name]:
+            raise RuntimeError(f"The published {name} changed while assembling the offline kit")
     if cli_override:
         shutil.copyfile(cli_override, root / "fuzix")
         write_json(root / "cli.json", {"schema": SCHEMA, "commit": os.environ["GITHUB_SHA"], "build": "cross"})
+        (legacy / marker).unlink(missing_ok=True)
     else:
         with tarfile.open(legacy / cli, "r:gz") as archive:
             entry = archive.getmember("fuzix")
@@ -88,6 +94,33 @@ def add_legacy(repo, host, root, releases, cli_override):
         (legacy / cli).unlink()
         (legacy / marker).rename(root / "cli.json")
     (root / "fuzix").chmod(0o755)
+
+
+def archive_parts(entries):
+    part = []
+    size = 0
+    for path in entries:
+        # Tar headers, padding, and long filenames add to the input size.
+        entry_size = path.stat().st_size + 4096
+        if part and size + entry_size > ARCHIVE_TARGET:
+            yield part
+            part = []
+            size = 0
+        part.append(path)
+        size += entry_size
+    if part:
+        yield part
+
+
+def write_bundle_archive(root, entries, output, stem):
+    archive = output / f"{stem}.tar.gz"
+    # Most members are already compressed SDK or emulator archives.
+    archive_directory(root, archive, entries, compresslevel=1)
+    if archive.stat().st_size >= RELEASE_ASSET_LIMIT:
+        raise RuntimeError(f"{archive.name} exceeds the GitHub release asset limit")
+    asset = archive.with_name(f"{stem}-{digest(archive)}.tar.gz")
+    archive.rename(asset)
+    return asset.name
 
 
 def prepare(repo, host, output, cli_override=None):
@@ -106,18 +139,29 @@ def prepare(repo, host, output, cli_override=None):
         add_legacy(repo, host, root, releases, cli_override)
         (root / "platform").write_text(host + "\n")
         (root / "repository").write_text(repo + "\n")
-        archive = output / f"fuzix-full-{host}.tar.gz"
-        archive_directory(root, archive)
-        if archive.stat().st_size >= 2_147_483_648:
-            raise RuntimeError(f"{archive.name} exceeds the GitHub release asset limit")
-        asset = archive.with_name(f"fuzix-full-{host}-{digest(archive)}.tar.gz")
-        archive.rename(asset)
+        entries = sorted(path for path in root.rglob("*") if path.is_file())
+        stem = f"fuzix-full-{host}"
+        parts = []
+        if sum(path.stat().st_size + 4096 for path in entries) <= ARCHIVE_TARGET:
+            asset = write_bundle_archive(root, entries, output, stem)
+        else:
+            base = [path for path in entries if path.parent == root or path == catalog_path]
+            legacy = [path for path in entries if path.parent == releases / LEGACY_RELEASE]
+            combined = next(archive_parts([*base, *legacy]))
+            if set(base) <= set(combined):
+                base = sorted(combined)
+            asset = write_bundle_archive(root, base, output, stem)
+            base_files = set(base)
+            for part in archive_parts(path for path in entries if path not in base_files):
+                parts.append(write_bundle_archive(root, part, output, f"{stem}-sdk"))
         index = {
             "schema": SCHEMA,
-            "asset": asset.name,
+            "asset": asset,
             "generation": generation(),
             "sdk_generation": catalog.get("publication_run", 0),
         }
+        if parts:
+            index["parts"] = parts
         if cli_override:
             index["cli_commit"] = os.environ["GITHUB_SHA"]
         write_json(output / f"bundle-{host}.json", index)
@@ -149,19 +193,31 @@ def freshness(index):
 def publish(repo, host, directory, cross):
     index = directory / f"bundle-{host}.json"
     info = json.loads(index.read_text())
-    asset = directory / info["asset"]
-    if info["schema"] != SCHEMA or asset.name != f"fuzix-full-{host}-{digest(asset)}.tar.gz":
-        raise ValueError(f"Invalid bundle for {host}")
+    if info["schema"] != SCHEMA:
+        raise ValueError(f"Invalid bundle index for {host}")
+    file_names = [info["asset"], *info.get("parts", [])]
+    files = []
+    for position, name in enumerate(file_names):
+        asset = directory / name
+        stem = f"fuzix-full-{host}" + ("-sdk" if position else "")
+        if name != asset.name or name != f"{stem}-{digest(asset)}.tar.gz":
+            raise ValueError(f"Invalid bundle archive for {host}: {name}")
+        files.append(asset)
     release = bundle_release(host, cross)
     if freshness(current_index(repo, release, index.name)) > freshness(info):
         print(f"A newer bundle already exists for {host}")
         return
-    add_assets(repo, release, [asset])
+    add_assets(repo, release, files)
     metadata = release_exists(repo, release)
     if not metadata:
         raise RuntimeError(f"Release {release} is not available after adding the bundle")
     label = "Linux cross-build" if cross else "native build"
-    notes = f"[Download {host} ({label})](https://github.com/{repo}/releases/download/{release}/{asset.name})"
+    download = f"https://github.com/{repo}/releases/download/{release}"
+    notes = f"[Download {host} ({label})]({download}/{files[0].name})"
+    if len(files) > 1:
+        notes += "\n\nFor the complete offline kit, extract the package above and every SDK archive below into the same directory.\n"
+        notes += "\n".join(f"- [SDK archive {number}]({download}/{asset.name})"
+                           for number, asset in enumerate(files[1:], 1))
     subprocess.run(["gh", "api", "--method", "PATCH", f"repos/{repo}/releases/{metadata['id']}",
                     "--raw-field", f"name=Complete FUZIX package for {host} ({label})",
                     "--raw-field", f"body={notes}", "--silent"], check=True)
@@ -170,7 +226,8 @@ def publish(repo, host, directory, cross):
 
 def publish_legacy(repo, host, directory):
     marker = f"bundle-cli-{host}.json"
-    if current_index(repo, LEGACY_RELEASE, marker).get("generation", 0) > generation():
+    previous = current_index(repo, LEGACY_RELEASE, marker)
+    if previous.get("generation", 0) > generation():
         print(f"A newer native CLI already exists for {host}")
         return
     files = sorted(path for path in directory.iterdir() if path.name != marker)
@@ -178,6 +235,10 @@ def publish_legacy(repo, host, directory):
         raise ValueError(f"Unexpected legacy assets for {host}")
     if not required_legacy(host) <= {marker, *(path.name for path in files)}:
         raise ValueError(f"Missing required legacy assets for {host}")
+    marker_path = directory / marker
+    index = json.loads(marker_path.read_text())
+    index["assets"] = {**previous.get("assets", {}), **{path.name: digest(path) for path in files}}
+    write_json(marker_path, index)
     if not release_exists(repo, LEGACY_RELEASE):
         # The host publishers share this compatibility release, but their asset names are disjoint.
         try:
@@ -188,7 +249,7 @@ def publish_legacy(repo, host, directory):
             if not release_exists(repo, LEGACY_RELEASE):
                 raise
     subprocess.run(["gh", "release", "upload", LEGACY_RELEASE, *files, "--repo", repo, "--clobber"], check=True)
-    subprocess.run(["gh", "release", "upload", LEGACY_RELEASE, directory / marker,
+    subprocess.run(["gh", "release", "upload", LEGACY_RELEASE, marker_path,
                     "--repo", repo, "--clobber"], check=True)
 
 

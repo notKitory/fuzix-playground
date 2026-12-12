@@ -2,17 +2,26 @@ use crate::bundle::Bundles;
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use indicatif::{ProgressBar, ProgressStyle};
-use std::cell::OnceCell;
-use std::collections::hash_map::DefaultHasher;
+use serde::Deserialize;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{hash_map::DefaultHasher, BTreeMap};
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tar::Archive;
 
 pub(crate) const SDK_REPO: &str = "notKitory/fuzix-sh";
 const SDK_RELEASE: &str = "prebuilt-latest";
+
+#[derive(Deserialize)]
+struct ComponentIndex {
+    schema: u32,
+    #[serde(default)]
+    assets: BTreeMap<String, String>,
+}
 
 pub struct ToolchainManager {
     base_dir: PathBuf,
@@ -22,6 +31,7 @@ pub struct ToolchainManager {
     sdk_cache: OnceCell<PathBuf>,
     emulator_cache: PathBuf,
     bundles: Bundles,
+    indexes: RefCell<BTreeMap<(String, String), BTreeMap<String, String>>>,
 }
 
 impl ToolchainManager {
@@ -37,7 +47,7 @@ impl ToolchainManager {
 
         let bundles = Bundles::new(base_dir.join("full-sdk"), arch);
         Ok(Self { base_dir, arch, repo: repo.to_string(), release: release.to_string(),
-            sdk_cache: OnceCell::new(), emulator_cache, bundles })
+            sdk_cache: OnceCell::new(), emulator_cache, bundles, indexes: RefCell::default() })
     }
 
     fn sdk_dir(&self) -> PathBuf {
@@ -54,18 +64,27 @@ impl ToolchainManager {
         self.base_dir.join("versioned-sdk").join(repo).join(self.arch)
     }
 
-    pub(crate) fn bundled_file(&self, repo: &str, release: &str, asset: &str) -> Result<Option<PathBuf>> {
+    pub(crate) fn bundled_file(&self, repo: &str, release: &str, asset: &str) -> Option<PathBuf> {
         self.bundles.file(repo, release, asset)
     }
 
+    pub(crate) fn adjacent_file(&self, repo: &str, release: &str, asset: &str) -> Option<PathBuf> {
+        self.bundles.adjacent_file(repo, release, asset)
+    }
+
     pub(crate) fn unpack_package(&self, repo: &str, release: &str, asset: &str, directory: &Path) -> Result<()> {
-        if let Some(path) = self.bundled_file(repo, release, asset)? {
-            return Archive::new(GzDecoder::new(fs::File::open(path)?)).unpack(directory)
+        let expected = asset.strip_suffix(".tar.gz").and_then(|name| name.rsplit_once('-'))
+            .map(|(_, checksum)| checksum)
+            .filter(|value| is_sha256(value))
+            .or_else(|| release.strip_prefix("sdk-tools-")?.rsplit_once('-')
+                .map(|(_, checksum)| checksum).filter(|value| is_sha256(value)));
+        if let Some(path) = self.bundled_file(repo, release, asset) {
+            return extract_file(&path, expected, directory)
                 .with_context(|| format!("Could not extract bundled package {asset}"));
         }
         let response = request_asset(repo, release, asset)
             .with_context(|| format!("Could not download {release}/{asset}"))?;
-        unpack_asset(response, asset, directory)
+        unpack_asset(response, asset, expected, directory)
     }
 
     pub fn toolchain_dir(&self) -> PathBuf {
@@ -89,41 +108,23 @@ impl ToolchainManager {
             return self.check_sdk(sdk);
         }
         let asset = format!("fuzix-sdk-{}.tar.gz", self.arch);
-        let mut sdk = self.sdk_dir();
-        if let Some(archive) = self.bundled_file(SDK_REPO, SDK_RELEASE, &asset)? {
-            // A new bundle can replace the SDK without changing its release tag or asset name.
-            let mut hash = DefaultHasher::new();
-            fs::read(archive)?.hash(&mut hash);
-            sdk.set_file_name(format!("{SDK_RELEASE}-{:016x}", hash.finish()));
-        }
-        if !sdk.is_dir() {
-            install_directory(&sdk, |work| {
-                self.unpack_package(SDK_REPO, SDK_RELEASE, &asset, work)?;
-                self.check_sdk(work)
-            })?;
-        }
+        let sdk = self.ensure_component(SDK_REPO, SDK_RELEASE, &[asset], &self.sdk_dir(),
+                                        |path| self.check_sdk(path))?;
         self.check_sdk(self.sdk_cache.get_or_init(|| sdk))
     }
 
     pub fn ensure_m68k_sdk(&self) -> Result<PathBuf> {
-        self.bundles.ensure(SDK_REPO)?;
         let sdk = self.base_dir.join("sdk-packages").join(self.arch).join("m68k").join(SDK_RELEASE);
         let required = &[
             "bin/m68k-elf-gcc", "bin/fuzix-m68k-cc", "fuzix/tools/elf2aout",
             "fuzix/elf2flt.ld", "fuzix/include/stdio.h", "fuzix/include/68000/stdint.h",
             "fuzix/libs/crt0_68000.o", "fuzix/libs/libc68000.a",
         ];
-        if !sdk.is_dir() {
-            let asset = format!("fuzix-sdk-m68k-{}.tar.gz", self.arch);
-            install_directory(&sdk, |work| {
-                self.unpack_package(SDK_REPO, SDK_RELEASE, &asset, work)?;
-                self.check_platform(work)?;
-                require_files(work, required)
-            })?;
-        }
-        self.check_platform(&sdk)?;
-        require_files(&sdk, required)?;
-        Ok(sdk)
+        let asset = format!("fuzix-sdk-m68k-{}.tar.gz", self.arch);
+        self.ensure_component(SDK_REPO, SDK_RELEASE, &[asset], &sdk, |path| {
+            self.check_platform(path)?;
+            require_files(path, required)
+        })
     }
 
     fn check_sdk(&self, directory: &Path) -> Result<()> {
@@ -148,7 +149,6 @@ impl ToolchainManager {
         if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)) {
             bail!("Invalid emulator name: {name:?}");
         }
-        self.bundles.ensure(&self.repo)?;
         let directory = self.emulator_cache.join(if name == "tiny68k" { "tiny68k-v0.4" } else { name });
         let needed = match name {
             "cpmsim" => &["cpmsim", "srctools/cpmrecv", "srctools/cpmsend"][..],
@@ -160,34 +160,107 @@ impl ToolchainManager {
             "mini68k" => &[name, "disk.img"],
             _ => &[name],
         };
-        if !directory.is_dir() {
-            let asset = format!("fuzix-emulator-{name}-{}.tar.gz", self.arch);
-            install_directory(&directory, |work| {
-                if let Some(path) = self.bundled_file(&self.repo, &self.release, &asset)? {
-                    Archive::new(GzDecoder::new(fs::File::open(path)?)).unpack(work)?;
-                    return require_files(work, needed);
-                }
-                let legacy = format!("z80pack-runtime-{}.tar.gz", self.arch);
-                if name == "cpmsim" {
-                    if let Some(path) = self.bundled_file(&self.repo, &self.release, &legacy)? {
-                        Archive::new(GzDecoder::new(fs::File::open(path)?)).unpack(work)?;
-                        return require_files(work, needed);
-                    }
-                }
-                let response = match request_asset(&self.repo, &self.release, &asset) {
-                    // The older release already has a standalone cpmsim package in the same format.
-                    Err(ureq::Error::Status(404, _)) if name == "cpmsim" => {
-                        request_asset(&self.repo, &self.release, &legacy)
-                            .with_context(|| format!("Could not download {asset} or {legacy}"))?
-                    }
-                    result => result.with_context(|| format!("Could not download {asset}"))?,
-                };
-                unpack_asset(response, &asset, work)?;
-                require_files(work, needed)
-            })?;
+        let mut assets = vec![format!("fuzix-emulator-{name}-{}.tar.gz", self.arch)];
+        if name == "cpmsim" {
+            assets.push(format!("z80pack-runtime-{}.tar.gz", self.arch));
         }
-        require_files(&directory, needed)?;
-        Ok(directory)
+        let release = if self.repo.eq_ignore_ascii_case(SDK_REPO) && self.release == "latest" {
+            SDK_RELEASE
+        } else {
+            &self.release
+        };
+        self.ensure_component(&self.repo, release, &assets, &directory, |path| require_files(path, needed))
+    }
+
+    fn component_checksum(&self, repo: &str, release: &str, assets: &[String]) -> Option<(usize, String)> {
+        let key = (repo.to_owned(), release.to_owned());
+        let mut indexes = self.indexes.borrow_mut();
+        let index = indexes.entry(key).or_insert_with(|| {
+            let marker = format!("bundle-cli-{}.json", self.arch);
+            let response = asset_request(repo, release, &marker).timeout(Duration::from_secs(8)).call();
+            response.ok()
+                .and_then(|response| serde_json::from_reader::<_, ComponentIndex>(response.into_reader().take(128 * 1024)).ok())
+                .filter(|index| index.schema == 1)
+                .map_or_else(BTreeMap::new, |index| index.assets)
+        });
+        assets.iter().enumerate().find_map(|(position, asset)| {
+            index.get(asset).filter(|hash| is_sha256(hash)).map(|hash| (position, hash.clone()))
+        })
+    }
+
+    fn ensure_component(
+        &self, repo: &str, release: &str, assets: &[String], old: &Path,
+        validate: impl Fn(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
+        let mut path = old.as_os_str().to_os_string();
+        path.push(".versions");
+        let versions = PathBuf::from(path);
+        let current = versions.join("current");
+        let install = |path: &Path, install: &dyn Fn(&Path) -> Result<()>| -> Result<()> {
+            if !path.is_dir() {
+                install_directory(path, |work| {
+                    install(work)?;
+                    validate(work)
+                })?;
+            }
+            validate(path)
+        };
+        for asset in assets {
+            if let Some(archive) = self.adjacent_file(repo, release, asset) {
+                let path = versions.join(checksum(&archive)?);
+                install(&path, &|work| extract_file(&archive, None, work))?;
+                return Ok(path);
+            }
+        }
+
+        let saved = fs::read_to_string(&current).ok().filter(|value| is_sha256(value))
+            .map(|value| versions.join(value)).filter(|path| validate(path).is_ok())
+            .or_else(|| validate(old).is_ok().then(|| old.to_path_buf()));
+        let mut update_error = None;
+        if let Some((position, hash)) = self.component_checksum(repo, release, assets) {
+            let asset = &assets[position];
+            let path = versions.join(&hash);
+            let result = install(&path, &|work| {
+                let response = request_asset(repo, release, asset)?;
+                unpack_asset(response, asset, Some(&hash), work)
+            });
+            match result {
+                Ok(()) => {
+                    if fs::read_to_string(&current).ok().as_deref() != Some(&hash) {
+                        replace_file(&current, hash.as_bytes())?;
+                    }
+                    return Ok(path);
+                }
+                Err(error) => update_error = Some(error.context(format!("Could not update {asset}"))),
+            }
+        }
+        if let Some(path) = saved {
+            if let Some(error) = update_error {
+                eprintln!("{error:#}. Using the installed component.");
+            }
+            return Ok(path);
+        }
+        for asset in assets {
+            if let Some(archive) = self.bundled_file(repo, release, asset) {
+                let path = versions.join(checksum(&archive)?);
+                install(&path, &|work| extract_file(&archive, None, work))?;
+                return Ok(path);
+            }
+        }
+        if let Some(error) = update_error {
+            return Err(error);
+        }
+        install(old, &|work| {
+            for asset in assets {
+                match request_asset(repo, release, asset) {
+                    Ok(response) => return unpack_asset(response, asset, None, work),
+                    Err(ureq::Error::Status(404, _)) => continue,
+                    Err(error) => return Err(error).with_context(|| format!("Could not download {asset}")),
+                }
+            }
+            bail!("No component archive found on {repo}/{release}: {}", assets.join(", "))
+        })?;
+        Ok(old.to_path_buf())
     }
 }
 
@@ -205,14 +278,56 @@ pub(crate) fn asset_request(repo: &str, release: &str, asset: &str) -> ureq::Req
     ureq::get(&url)
 }
 
-pub(crate) fn unpack_asset(response: ureq::Response, asset: &str, destination: &Path) -> Result<()> {
+fn unpack_asset(response: ureq::Response, asset: &str, expected: Option<&str>, destination: &Path) -> Result<()> {
     let bar = response.header("Content-Length").and_then(|length| length.parse().ok())
         .map_or_else(ProgressBar::new_spinner, ProgressBar::new);
     bar.set_style(ProgressStyle::with_template("  {spinner:.green} {bytes} {binary_bytes_per_sec}")?);
-    let reader = GzDecoder::new(bar.wrap_read(response.into_reader()));
-    let result = Archive::new(reader).unpack(destination);
+    let mut download = bar.wrap_read(response.into_reader());
+    let result = if let Some(expected) = expected {
+        let archive = destination.join(".download");
+        io::copy(&mut download, &mut fs::File::create(&archive)?)?;
+        verify_checksum(&archive, expected)?;
+        let reader = fs::File::open(&archive)?;
+        fs::remove_file(archive)?;
+        Archive::new(GzDecoder::new(reader)).unpack(destination)
+    } else {
+        Archive::new(GzDecoder::new(download)).unpack(destination)
+    };
     bar.finish_and_clear();
     result.with_context(|| format!("Could not extract package {asset}"))
+}
+
+fn extract_file(path: &Path, expected: Option<&str>, destination: &Path) -> Result<()> {
+    if let Some(expected) = expected {
+        verify_checksum(path, expected)?;
+    }
+    Archive::new(GzDecoder::new(fs::File::open(path)?)).unpack(destination)?;
+    Ok(())
+}
+
+fn checksum(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let size = file.read(&mut buffer)?;
+        if size == 0 {
+            break;
+        }
+        digest.update(&buffer[..size]);
+    }
+    Ok(digest.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn verify_checksum(path: &Path, expected: &str) -> Result<()> {
+    if !checksum(path)?.eq_ignore_ascii_case(expected) {
+        bail!("SHA-256 mismatch for the FUZIX package");
+    }
+    Ok(())
+}
+
+pub(crate) fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub(crate) fn install_directory(destination: &Path, install: impl FnOnce(&Path) -> Result<()>) -> Result<()> {

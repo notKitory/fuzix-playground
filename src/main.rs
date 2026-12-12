@@ -93,6 +93,15 @@ enum Commands {
 
     /// Build, copy to disk, and run test in sequence
     Test {
+        /// FUZIX board matching the boot image
+        #[arg(long)]
+        platform: Option<String>,
+        /// FUZIX tag or commit matching the boot image
+        #[arg(long)]
+        fuzix: Option<String>,
+        /// Prepare the SDK locally from the exact upstream sources
+        #[arg(long)]
+        from_source: bool,
         /// Source file to test
         #[arg(value_name = "SOURCE.c")]
         source: Option<PathBuf>,
@@ -169,15 +178,34 @@ fn main() -> Result<ExitCode> {
             }
         },
         Commands::Run { command, args, verbose, emulator } => {
-            let status = commands::run::execute(command, args, verbose, emulator, &config, &toolchain)?;
+            if let Some(emulator) = emulator {
+                config.target.select_emulator(emulator);
+            }
+            let status = commands::run::execute(command, args, verbose, &config, &toolchain)?;
             return Ok(ExitCode::from(status));
         }
-        Commands::Test { source, args, verbose, emulator } => {
+        Commands::Test { source, args, verbose, emulator, platform, fuzix, from_source } => {
+            let emulator = emulator.or_else(|| {
+                platform.as_deref()
+                    .filter(|&board| config.target.image_board() != Some(board))
+                    .and_then(config::TargetConfig::emulator_for_board)
+                    .map(str::to_owned)
+            });
+            if platform.is_some() {
+                config.target.platform = platform;
+            }
+            if fuzix.is_some() {
+                config.target.fuzix = fuzix;
+            }
+            config.target.from_source = from_source;
             let status = commands::test::execute(source, args, verbose, emulator, &config, &toolchain)?;
             return Ok(ExitCode::from(status));
         }
         Commands::Shell { emulator } => {
-            commands::shell::execute(emulator, &config, &toolchain)?;
+            if let Some(emulator) = emulator {
+                config.target.select_emulator(emulator);
+            }
+            commands::shell::execute(&config, &toolchain)?;
         }
         Commands::Emulators => {
             commands::emulators::execute();

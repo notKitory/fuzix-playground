@@ -22,10 +22,14 @@ pub fn execute(
         let source = source.unwrap_or_else(|| PathBuf::from(&config.project.source));
         return Registry::new(toolchain)?.build(
             platform, revision, &source, output, make_targets, config.target.from_source,
+            config.target.cpu_explicit.then_some(config.target.cpu.as_str()),
         );
     }
     if config.target.fuzix.is_some() || config.target.from_source {
         bail!("Select a board with --platform or [target].platform when selecting a FUZIX revision");
+    }
+    if !config.target.is_m68k() && !matches!(config.target.cpu.as_str(), "8080" | "z80") {
+        bail!("No legacy compiler profile for CPU {}; select a board with --platform", config.target.cpu);
     }
     if make_targets.is_some() || !config.target.is_m68k() {
         toolchain.ensure_sdk()?;

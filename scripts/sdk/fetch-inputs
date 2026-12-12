@@ -12,7 +12,8 @@ mkdir -p "$output"
 output=$(CDPATH= cd -- "$output" && pwd)
 
 if [ "$legacy" = true ]; then
-    git -C "$upstream" rev-parse --verify 'refs/tags/v0.4^{commit}' > "$output/legacy-fuzix.commit"
+    # Keep the bootstrap SDK on the revision used by the bundled test images.
+    git -C "$upstream" rev-parse --verify 'c637545f53d85be050af699dbfe03d5b899e1feb^{commit}' > "$output/legacy-fuzix.commit"
     bash "$sdk_scripts/fetch-emulator-inputs" "$output/emulators"
 fi
 python3 - "$plan" "$output/legacy-fuzix.commit" <<'PY' > "$scratch/commits"
@@ -49,10 +50,12 @@ while IFS= read -r commit; do
     fi
 done < "$scratch/commits"
 
-for project in Fuzix-Compiler-Kit Fuzix-Bintools; do
+for input in 'Fuzix-Compiler-Kit 855ec4551e66e0340e1855494d87aafaa135dc52' \
+             'Fuzix-Bintools 4b7f602e3aa4710551ca2efad10d2b8e22df9b51'; do
+    read -r project revision <<< "$input"
     repo="$scratch/$project"
     git init --quiet "$repo"
-    "$sdk_scripts/retry" git -C "$repo" fetch --no-tags --depth=1 "https://codeberg.org/EtchedPixels/$project.git" HEAD
+    "$sdk_scripts/retry" git -C "$repo" fetch --no-tags --depth=1 "https://codeberg.org/EtchedPixels/$project.git" "$revision"
     git -C "$repo" rev-parse --verify FETCH_HEAD > "$output/$project.commit"
     git -C "$repo" archive --format=tar.gz -o "$output/$project.tar.gz" FETCH_HEAD
 done
