@@ -14,26 +14,32 @@ runs:
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends \
           byacc bison build-essential flex gputils libbsd-dev libmd-dev make perl pkg-config texinfo
-        for package in cc65 sdcc gcc-arm-none-eabi gcc-riscv64-unknown-elf gcc-xtensa-lx106; do
+        for package in cc65 gcc-arm-none-eabi gcc-riscv64-unknown-elf gcc-xtensa-lx106; do
           if ! sudo apt-get install -y --no-install-recommends "$package"; then
             echo "::warning::Optional cross-compiler package unavailable: $package"
           fi
         done
-        mkdir -p "$RUNNER_TEMP/cross-bin"
-        for tool in /usr/bin/riscv64-unknown-elf-*; do
-          if [ -x "$tool" ]; then
-            name=${tool##*/riscv64-unknown-elf-}
-            ln -s "$tool" "$RUNNER_TEMP/cross-bin/riscv-unknown-elf-$name"
-          fi
-        done
-        echo "$RUNNER_TEMP/cross-bin" >> "$GITHUB_PATH"
+        # Ubuntu's SDCC crashes on inet_aton.c in the ABI 0 runtimes.
+        if [[ -f upstream-inputs/sdcc-libraries.deb ]]; then
+          arch=$(dpkg --print-architecture)
+          case "$arch" in
+            amd64) sha=897f0de383eafc0527466ebbe129f40756589099939ccd683a5ccecca9d5637d ;;
+            arm64) sha=285bee27651bf860ddb4f8e91e0e2aa1d3e464b8b15d534f7ecdbde7b781e284 ;;
+            *) echo "Unsupported SDCC architecture $arch" >&2; exit 1 ;;
+          esac
+          curl -fLsS --retry 3 --max-time 60 \
+            "https://deb.debian.org/debian/pool/main/s/sdcc/sdcc_4.0.0+dfsg-2_${arch}.deb" -o "$RUNNER_TEMP/sdcc.deb"
+          printf '%s  %s\n' "$sha" "$RUNNER_TEMP/sdcc.deb" | sha256sum -c
+          dpkg-deb -x upstream-inputs/sdcc-libraries.deb "$RUNNER_TEMP/sdcc-abi0"
+          dpkg-deb -x "$RUNNER_TEMP/sdcc.deb" "$RUNNER_TEMP/sdcc-abi0"
+        fi
 
     - name: Install build tools on macOS
       if: runner.os == 'macOS'
       shell: bash
       run: |
         brew install byacc bison flex gputils make pkg-config binutils
-        for package in cc65 sdcc arm-none-eabi-gcc; do
+        for package in cc65 sdcc arm-none-eabi-gcc riscv64-elf-gcc; do
           if ! brew install "$package"; then
             echo "::warning::Optional cross-compiler package unavailable: $package"
           fi
@@ -80,6 +86,11 @@ runs:
     - name: Package upstream runtimes and check the existing example
       shell: bash
       run: |
+        if [[ -x "$RUNNER_TEMP/sdcc-abi0/usr/bin/sdcc" ]]; then
+          export SDCC_HOME="$RUNNER_TEMP/sdcc-abi0/usr"
+          export PATH="$SDCC_HOME/bin:$PATH"
+          sdcc --version
+        fi
         refresh_z80=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("refresh_z80") or "")' "plans/$SDK_HOST.json")
         while IFS= read -r commit; do
           if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
@@ -103,7 +114,7 @@ runs:
             kit="$RUNNER_TEMP/kit-$commit"
             mkdir -p "$kit/source" "$kit/support/scripts/sdk"
             tar -xzf "$snapshot" -C "$kit/source"
-            cp scripts/sdk/{package.py,recipe.mk,fuzix-cc,syscall-8070.s} "$kit/support/scripts/sdk/"
+            cp scripts/sdk/{package.py,recipe.mk,fuzix-cc,syscall-8070.s,crt0-riscv32.S} "$kit/support/scripts/sdk/"
             cp hello.c "$kit/support/"
             if [ -n "${FUZIX_SDCC_LIBDIR:-}" ]; then
               cp -a "$FUZIX_SDCC_LIBDIR" "$kit/support/"

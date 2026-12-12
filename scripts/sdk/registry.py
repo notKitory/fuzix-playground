@@ -16,7 +16,7 @@ from package import SCHEMA, archive_directory, digest, uses_bundled_fcc_z80, wri
 CATALOG = "sdk-catalog-v1"
 HOSTS = ("darwin-arm64", "linux-amd64", "linux-arm64")
 SHA = re.compile(r"[0-9a-f]{40}")
-TAG_RECIPE_VERSION = 1
+TAG_RECIPE_VERSION = 2
 SDK_PATHS = (
     "Kernel/platform",
     ":(glob)Kernel/platform-*/**",
@@ -113,11 +113,13 @@ def make_plan(source, previous, limit, requested=None):
     pending_tags = list(dict.fromkeys(commit for commit in refs.values() if commit not in known))
     checked = set(previous.get("m68k_checked", []))
     tag_recipes = previous.get("tag_recipe_versions", {})
-    refresh_tags = {commit for commit in refs.values() if tag_recipes.get(commit, 0) < TAG_RECIPE_VERSION}
+    # Retry missing boards on the current master even if upstream hasn't changed.
+    revisions = [head if pending else cursor, *refs.values()]
+    refresh_tags = {commit for commit in revisions if tag_recipes.get(commit, 0) < TAG_RECIPE_VERSION}
     refresh_z80 = refs.get("v0.4")
     if refresh_z80 == previous.get("z80_rescan"):
         refresh_z80 = None
-    repair = refresh_z80 or next((commit for commit in refs.values() if commit in known and commit in refresh_tags), None)
+    repair = refresh_z80 or next((commit for commit in revisions if commit in known and commit in refresh_tags), None)
     if not repair:
         repair = next((commit for commit in (cursor, *refs.values()) if commit in known and commit not in checked), None)
     rebuild = None

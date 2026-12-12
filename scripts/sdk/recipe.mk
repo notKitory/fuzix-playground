@@ -8,7 +8,12 @@ CFLAGS = -Os -D__STDC__ -I$(ROOT)/Library/include -I$(ROOT)/Library/include/8080
 else ifeq ($(FUZIX_SDK_MODE),sdcc-z80)
 CC = sdcc
 CFLAGS = -O2
-FUZIX_SDK_CC = $(ROOT)/Library/tools/fcc-sdcc -mz80
+FUZIX_SDK_CC = $(ROOT)/Library/tools/fcc-sdcc -m$(or $(FUZIX_SDCC_CPU),$(USERCPU))
+ifeq ($(TARGET),zx128)
+ifneq ($(wildcard $(ROOT)/Library/libs/crt0-zx128.rel),)
+FUZIX_SDCC_PLATFORM = -tzx128
+endif
+endif
 else
 FUZIX_SDK_RULES ?= $(ROOT)/rules.mk
 include $(FUZIX_SDK_RULES)
@@ -41,7 +46,12 @@ ifeq ($(FUZIX_SDK_MODE),fcc-v04)
 	"$(ROOT)/Library/tools/binman85" program
 else ifeq ($(FUZIX_SDK_MODE),sdcc-z80)
 	@source "$$FUZIX_SDK_LINK_OPTIONS"; \
-	$(FUZIX_SDK_CC) $$FUZIX_SDK_OBJECTS -o program "$${options[@]}"
+	$(FUZIX_SDK_CC) $(FUZIX_SDCC_PLATFORM) $$FUZIX_SDK_OBJECTS -o program "$${options[@]}"
+else ifneq ($(strip $(SDK_65C816_LOAD)),)
+	@set -e; source "$$FUZIX_SDK_LINK_OPTIONS"; \
+	ld6502 -b -C $(SDK_65C816_LOAD) -Z 0 -s -o program.raw $(CRT0) $$FUZIX_SDK_OBJECTS \
+	    "$${options[@]}" "$(ROOT)/Library/libs/libc65c816.a" "$$FUZIX_FCC_LIB/65c816/lib65c816.a"; \
+	dd if=program.raw of=program bs=$(SDK_65C816_LOAD) skip=1 2>/dev/null
 else ifneq ($(strip $(ELF2FUZIX)),)
 	@set -e; source "$$FUZIX_SDK_LINK_OPTIONS"; \
 	$(LINKER) $(CRT0) $$FUZIX_SDK_OBJECTS -o program.elf $(LINKER_OPT) "$${options[@]}" $(LINKER_TAIL); \

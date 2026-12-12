@@ -111,7 +111,11 @@ object_suffix=o
 assembly_suffix=s
 if [[ $mode == sdcc-z80 ]]; then
     export FUZIX_SDCC_ROOT="$FUZIX_ROOT/Library"
+    export FUZIX_SDCC_CPU="$runtime_cpu"
     sdcc_help=$(sdcc --help 2>&1 || true)
+    if [[ $runtime_cpu == ez80_z80 && $sdcc_help == */ez80/* ]]; then
+        export FUZIX_SDCC_EZ80=1
+    fi
     if [[ $sdcc_help == *--sdcccall* ]]; then
         export FUZIX_SDCCCALL0=1
     fi

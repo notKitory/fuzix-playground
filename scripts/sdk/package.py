@@ -22,10 +22,10 @@ LOAD = re.compile(r"^[ \t]*#[ \t]*define[ \t]+PROGLOAD[ \t]+([^\n/]+)", re.M)
 EXEC16 = {
     "8080": (1, 0), "8085": (1, 1), "z80": (1, 2), "ez80_z80": (1, 2),
     "6800": (2, None), "6803": (2, None), "6303": (2, None), "68hc11": (2, None),
-    "6502": (3, None), "65c816": (3, None), "6809": (4, None), "r2k": (5, None),
+    "6502": (3, None), "65c816": (3, 3), "6809": (4, None), "r2k": (5, None),
     "super8": (5, 0), "8086": (8, None), "8070": (10, 0),
 }
-LEGACY_EXEC16 = {"z80": (0xC3, 0x18), "6502": (0x4C,), "6809": (0x7E,)}
+LEGACY_EXEC16 = {"z80": (0xC3, 0x18), "ez80_z80": (0x18,), "6502": (0x4C,), "6809": (0x7E,)}
 LEGACY_RULE = re.compile(r"^\s*(ROOT|PLATFORM|CC|CFLAGS|ASM|AS|LINKER|LINKER_OPT|LINKER_TAIL|LIBGCCDIR|CRT0|ELF2FUZIX)\s*[:?+]?=")
 
 
@@ -68,6 +68,17 @@ def inventory(source):
             makefile = directory / "Makefile"
             if makefile.is_file():
                 settings = dict(CPU_SETTING.findall(makefile.read_text(errors="replace")))
+        if not settings:
+            # amstradnc declares the same CPU in nc100/ and nc200/.
+            variants = [dict(CPU_SETTING.findall(path.read_text(errors="replace")))
+                        for path in directory.glob("*/target.mk")]
+            if variants and all(item == variants[0] for item in variants):
+                settings = variants[0]
+        if not settings and name == "genie-eg64":
+            # v0.2rc2 selects the Z80 library directly in its linker file.
+            linker = directory / "fuzix.lnk"
+            if linker.is_file() and "-l z80" in linker.read_text().splitlines():
+                settings = {"CPU": "z80"}
         config = directory / "config.h"
         loads = sorted({value.strip() for value in LOAD.findall(config.read_text(errors="replace"))}) if config.is_file() else []
         cpu = settings.get("CPU")
@@ -135,7 +146,7 @@ def build_host_helpers(source, env, make):
             pass
 
 
-def rules_for(source, user_cpu):
+def rules_for(source, user_cpu, env):
     for directory in ("Target", "Applications"):
         candidate = source / directory / f"rules.{user_cpu}"
         if candidate.is_file():
@@ -146,9 +157,22 @@ def rules_for(source, user_cpu):
             if user_cpu == "super8":
                 # FCC's size optimizer emits immediate-push helpers absent from libsuper8.
                 rules = rules.replace(" -Os", " -O")
-            if user_cpu == "armm0":
-                # FUZIX provides libc. Use GCC's own stdint.h without pulling in Newlib headers.
-                rules += "\nCFLAGS += -ffreestanding\n"
+            if user_cpu == "65c816" and "cc65c816" in rules:
+                rules = rules.replace("cc65c816", "fcc -m65c816").replace("as65c816", "fcc -m65c816")
+            if user_cpu == "65c816" and "fcc -m65c816" in rules:
+                # The two kernels have different fixed load pages and no relocation slot in crt0.
+                rules += "\nifeq ($(TARGET),rcbus-65c816)\nSDK_65C816_LOAD = 8192\n"
+                rules += "CRT0 = $(ROOT)/Library/libs/crt0_65c816_2000.o\n"
+                rules += "else ifeq ($(TARGET),v65c816)\nSDK_65C816_LOAD = 256\nendif\n"
+            if user_cpu in ("armm0", "armm4"):
+                # FUZIX provides libc and declares bool itself on older revisions.
+                rules += "\nCFLAGS += -ffreestanding -std=gnu11\n"
+            if user_cpu == "riscv32":
+                for prefix in ("riscv-unknown-elf-", "riscv64-unknown-elf-", "riscv64-elf-"):
+                    if shutil.which(prefix + "gcc", path=env["PATH"]):
+                        rules = rules.replace("riscv-unknown-elf-", prefix)
+                        break
+                rules += "\nCFLAGS += -std=gnu11\n"
             return rules
     candidate = source / "Applications/util" / f"Makefile.{user_cpu}"
     if candidate.is_file():
@@ -181,6 +205,25 @@ def prepare_sdcc(source, directory, env):
     )
     # FUZIX 0.2 used -r to opt in. Later drivers already default to relocation.
     patched = patched.replace("static int relocatable = 0;", "static int relocatable = 1;")
+    if "static int relocatable" in original:
+        patched = patched.replace('if (strcmp(platform, "-zx128") == 0) {',
+                                  'if (strcmp(platform, "-zx128") == 0) {\n    relocatable = 0;')
+        # v0.3 names the fixed-address link output program.ihx too.
+        if 'extendname("",relocmap(undotslash(rootname), pass), "ihx")' in original:
+            patched = patched.replace('add_argument(target);',
+                                      'add_argument(extendname("", rootname, "ihx"));')
+    else:
+        # v0.2rc2 has no relocator. binman needs the same page as the linker.
+        patched = patched.replace('add_argument("--code-loc");', '''add_argument("--code-loc");
+    const char *board = getenv("FUZIX_PLATFORM");
+    if (board && !strcmp(board, "px4plus"))
+        progbase = 0x6000;
+    if (board && (!strcmp(board, "trs80m1") || !strcmp(board, "genie-eg64")))
+        progbase = 0x8000;''')
+    # SDCC 4.6 renamed its eZ80 port. Keep the upstream library and crt0 names.
+    patched = patched.replace('add_option("-m", cpu?cpu:"z80");',
+                              'add_option("-m", cpu && !strcmp(cpu, "ez80_z80") && getenv("FUZIX_SDCC_EZ80")'
+                              ' ? "ez80" : (cpu ? cpu : "z80"));')
     patched = patched.replace("_exit(0);", "_exit(127);")
     replacement = """
 #include <stdio.h>
@@ -206,6 +249,131 @@ static const char *fuzix_sdk_path(const char *suffix)
     return driver
 
 
+def legacy_cc65_configs(source, libs):
+    template = libs / "ld65-v65c816.cfg"
+    if not template.is_file():
+        return
+    for board in ("appleiie", "v65c816-big"):
+        config = source / f"Kernel/platform-{board}/config.h"
+        target = libs / f"ld65-{board}.cfg"
+        if target.exists() or not config.is_file():
+            continue
+        # These ports share crt0_6502.s, which writes the linked load page into FZX1.
+        bounds = re.findall(r"^#define\s+PROG(LOAD|TOP)\s+(0x[\da-fA-F]+)\b", config.read_text(), re.M)
+        if len(bounds) != 2 or {key for key, _ in bounds} != {"LOAD", "TOP"}:
+            continue
+        memory = {key: int(value, 16) for key, value in bounds}
+        start, top = memory["LOAD"], memory["TOP"]
+        if 0 < start < top <= 0x10000 and start % 256 == 0:
+            layout = "start = $0100, size = $FB00"
+            text = template.read_text()
+            if text.count(layout) == 1:
+                target.write_text(text.replace(layout, f"start = ${start:04X}, size = ${top - start:04X}"))
+
+
+def prepare_zx128(source, libs, work, env):
+    # This port enters the kernel at 0xfff7 instead of using the Z80 RST vector.
+    # Keep the ordinary c.lib intact for other boards sharing this sysroot.
+    startup = source / "Library/libs/crt0-zx128.s"
+    syscall = source / "Library/libs/fuzix/syscall-zx128.s"
+    if not startup.is_file() or not syscall.is_file():
+        raise Unavailable("The ZX128 port lacks its fixed-address startup or syscall stub")
+    command(["sdasz80", "-o", libs / "crt0-zx128.rel", startup], cwd=work, env=env)
+    command(["sdasz80", "-o", "syscall.rel", syscall], cwd=work, env=env)
+    archive = libs / "c-zx128.lib"
+    shutil.copy2(libs / "c.lib", archive)
+    command(["sdar", "rs", archive, "syscall.rel"], cwd=work, env=env)
+
+
+def ez80_library(archive, work, env):
+    # SDCC 4.6 compares the full port name and calling convention at link time.
+    # Reindex the ABI 0 archive after updating the option records in its .rel members.
+    members = work / "ez80-members"
+    members.mkdir()
+    command(["sdar", "x", archive], cwd=members, env=env)
+    objects = sorted(members.glob("*.rel"))
+    if not objects:
+        raise Unavailable("The eZ80 support library has no SDCC objects")
+    for path in objects:
+        data = path.read_bytes()
+        path.write_bytes(data.replace(b"\nO -mez80_z80\n", b"\nO -mez80 sdcccall(0)\n"))
+    command(["sdar", "rcs", archive.name, *(path.name for path in objects)], cwd=members, env=env)
+    return members
+
+
+def prepare_riscv_linker(dest, library, compiler, work, env):
+    linker = dest / "link/ldriscv32"
+    script = linker.read_text().replace("riscv-unknown-elf-", compiler.removesuffix("gcc"))
+    script = script.replace("elf32lriscv_ilp32", "elf32lriscv")
+    linker.write_text(script.replace("#!/bin/bash\n", "#!/bin/bash\nset -e\n", 1))
+    # Older converters double-count the 32-byte stub area, overread the last
+    # aligned block and write the text before rebasing it. Keep the relocation
+    # records in place and rewrite the corrected body after the final header.
+    converter = library / "tools/riscv32toaout.c"
+    text = converter.read_text()
+    if "hdr.a_text += 0x20;" in text:
+        text = text.replace("hdr.a_text += 0x20;", "")
+        text = text.replace("Loading %d bytes", "Loading %zu bytes")
+        text = text.replace("malloc(len + 0x20)", "calloc(1, hdr.a_text + hdr.a_data)")
+        text = text.replace("bsize - hdr.a_data", "bsize - dsize")
+        text = text.replace("if (tsize == 0 || dsize == 0 || hdr.a_entry == 0)",
+                            "if (tsize < 0x1020 || dusize < tsize || dsize < dusize || bsize < dsize || !hdr.a_entry)")
+        text = text.replace("fclose(o);", """if (fwrite(b0, hdr.a_text + hdr.a_data, 1, o) != 1)
+        return 1;
+    fclose(o);""")
+        patched = work / converter.name
+        patched.write_text(text)
+        command([env.get("HOSTCC", "cc"), "-o", dest / "tools/riscv32toaout", patched], env=env)
+
+
+def prepare_65c816(source, work, makefile, env):
+    libs = makefile.parent
+    if "cc65c816" in makefile.read_text():
+        # The v0.5rc1 syscall generator invokes the former standalone driver.
+        wrapper = work / "cc65c816"
+        wrapper.write_text('#!/bin/sh\nexec fcc -m65c816 "$@"\n')
+        wrapper.chmod(0o755)
+        env = {**env, "PATH": str(work) + os.pathsep + env["PATH"]}
+        # ld6502 scans each archive once. Use the same dependency order as Makefile.common.
+        makefile.write_text(makefile.read_text().replace(
+            "rc syslib$(PLATFORM).lib $$(cat syslib.l)",
+            "rc syslib$(PLATFORM).lib `lorder65c816 $$(cat syslib.l) | tsort`"))
+        # STY has no absolute,X addressing mode.
+        setjmp = libs / "setjmp_65c816.s"
+        setjmp.write_text(setjmp.read_text().replace("sty 2,x", "tya\n\tsta 2,x"))
+        stub = libs / "fuzix65c816/syscall.s"
+        if not stub.exists():
+            stub.parent.mkdir(exist_ok=True)
+            # FCC's Y register points to 16-bit arguments. Only the caller
+            # knows how many to discard for a variadic syscall.
+            body = [".65c816", ".a16", ".i16", ".code"]
+            for count in range(4, 0, -1):
+                body.extend([f".export __syscall{count}", f"__syscall{count}:", "iny", "iny"])
+            body.extend([".export __syscall0", ".export __syscallv", "__syscall0:", "__syscallv:", "rts"])
+            stub.write_text("\n".join(body) + "\n")
+    include = work / "Library/include/65c816"
+    if not include.exists():
+        # Same 16-bit FCC data model. Use the port's own varargs and bool definitions.
+        include.mkdir()
+        for name in ("stdarg.h", "stdbool.h"):
+            shutil.copy2(source / "Kernel/cpu-65c816" / name, include)
+        for name in ("stdint.h", "stddef.h"):
+            shutil.copy2(source / "Library/include/8080" / name, include)
+    for path in libs.glob("crt0*_65c816.s"):
+        text = path.read_text()
+        if "0x90" in text and "6502 series" in text:
+            text = re.sub(r"\.byte 2\s+; 6502 series", ".byte 3 ; A_6502", text)
+            text = text.replace(".byte 0x90", ".byte 3").replace(".byte 1\t", ".byte >__text\t")
+            text = re.sub(r"\.byte 0\s+; No ZP on 8080", ".byte __zp_size", text)
+            path.write_text(text)
+        # The text length includes literals between __code and __data.
+        high = path.with_name(path.stem + "_2000.s")
+        high.write_text(text.replace("__data-0x100", "__data-0x2000"))
+        command(["fcc", "-m65c816", "-c", "-o", high.with_suffix(".o").name, high.name],
+                cwd=path.parent, env=env)
+    return env
+
+
 def prepare_runtime(source, sdk, directory, runtime_cpu, env, make, mode, compiler):
     library = source / "Library"
     makefile = library / "libs" / f"Makefile.{runtime_cpu}"
@@ -218,6 +386,8 @@ def prepare_runtime(source, sdk, directory, runtime_cpu, env, make, mode, compil
             (work / name).symlink_to(source / name)
     shutil.copytree(library, work / "Library", symlinks=True)
     runtime_makefile = work / "Library/libs" / makefile.name
+    if runtime_cpu == "65c816" and compiler == "fcc":
+        env = prepare_65c816(source, work, runtime_makefile, env)
     if runtime_cpu == "8070":
         stub = runtime_makefile.parent / "fuzix8070/syscall.s"
         if not stub.is_file():
@@ -225,7 +395,11 @@ def prepare_runtime(source, sdk, directory, runtime_cpu, env, make, mode, compil
             shutil.copy2(HERE / "syscall-8070.s", stub)
             runtime_makefile.write_text(runtime_makefile.read_text().replace("mkstemps.c mntent.o", "mkstemps.c mntent.c"))
     if runtime_cpu == "super8":
-        runtime_makefile.write_text(runtime_makefile.read_text().replace(" -Os", " -O"))
+        recipe = runtime_makefile.read_text().replace(" -Os", " -O")
+        # With 32-bit doubles, math.h maps scalbln(x,n) to scalbf(x,(float)n).
+        if (library / "libs/scalbf.c").is_file() and "#define scalbln(" in (library / "include/math.h").read_text():
+            recipe = recipe.replace("scalbnf.c scalbln.c", "scalbnf.c scalbf.c")
+        runtime_makefile.write_text(recipe)
     for header in ("userstructs.h", "drivewire.h"):
         exported = source / "Kernel/include" / header
         if exported.is_file():
@@ -248,20 +422,26 @@ def prepare_runtime(source, sdk, directory, runtime_cpu, env, make, mode, compil
         profile_env["FUZIX_CCOPTS"] = "-O2"
         help_output = subprocess.run(["sdcc", "--help"], env=env, capture_output=True, text=True)
         modern = "--sdcccall" in help_output.stdout + help_output.stderr
+        if runtime_cpu == "ez80_z80" and "/ez80/" in help_output.stdout + help_output.stderr:
+            profile_env["FUZIX_SDCC_EZ80"] = "1"
         legacy_sdcc = HERE.parent.parent / "sdcc-abi0"
         libdir = env.get("FUZIX_SDCC_LIBDIR")
-        if not libdir and (legacy_sdcc / "z80.lib").is_file():
+        archive = f"{runtime_cpu}.lib"
+        if not libdir and (legacy_sdcc / archive).is_file():
             libdir = legacy_sdcc
         if not libdir and not modern:
-            search = command(["sdcc", "-mz80", "--print-search-dirs"], env=env)
+            search = command(["sdcc", f"-m{runtime_cpu}", "--print-search-dirs"], env=env)
             libdirs = search.partition("libdir:\n")[2].partition("libpath:\n")[0].splitlines()
-            libdir = next((path for path in libdirs if path and (Path(path) / "z80.lib").is_file()), None)
-        if not libdir or not (Path(libdir) / "z80.lib").is_file():
-            raise Unavailable("Set FUZIX_SDCC_LIBDIR to the directory containing an SDCC ABI 0 z80.lib")
+            libdir = next((path for path in libdirs if path and (Path(path) / archive).is_file()), None)
+        if not libdir or not (Path(libdir) / archive).is_file():
+            raise Unavailable(f"Set FUZIX_SDCC_LIBDIR to the directory containing an SDCC ABI 0 {archive}")
         libdir = Path(libdir).resolve()
-        if b"sdcccall(1)" in (libdir / "z80.lib").read_bytes():
-            raise Unavailable(f"{libdir / 'z80.lib'} uses SDCC ABI 1, but this SDK requires ABI 0")
-        profile_env["FUZIX_SDCC_LIBDIR"] = str(libdir)
+        if b"sdcccall(1)" in (libdir / archive).read_bytes():
+            raise Unavailable(f"{libdir / archive} uses SDCC ABI 1, but this SDK requires ABI 0")
+        support = libdir
+        if runtime_cpu == "ez80_z80" and profile_env.get("FUZIX_SDCC_EZ80"):
+            support = ez80_library(libdir / archive, work, env)
+        profile_env["FUZIX_SDCC_LIBDIR"] = str(support)
         libclean = tools / "libclean"
         script = libclean.read_text().replace('$(../../Kernel/tools/findsdcc $CPU)', '"$FUZIX_SDCC_LIBDIR"')
         libclean.write_text(script.replace('$LIBZ80/$CPU.lib', '"$LIBZ80/$CPU.lib"').replace('-d $LIBZ80', '-d "$LIBZ80"'))
@@ -270,15 +450,26 @@ def prepare_runtime(source, sdk, directory, runtime_cpu, env, make, mode, compil
             # Modern SDCC can fail in global CSE on the historical tzset.c with -O2 and ABI 0.
             with runtime_makefile.open("a") as recipe:
                 recipe.write("\ntzset.rel: FUZIX_CCOPTS += -Wc,--nogcse\n")
-        assignments.append(f"CC={driver} -mz80")
+        assignments.append(f"CC={driver} -m{runtime_cpu}")
     elif compiler == "m68k-elf-gcc":
         # GCC 15+ defaults to C23, whereas the FUZIX library still uses old declarations.
         assignments.append("CC=m68k-elf-gcc -std=gnu11")
-    elif runtime_cpu == "armm0" and compiler == "arm-none-eabi-gcc":
-        assignments.append("CC=arm-none-eabi-gcc -ffreestanding")
+    elif runtime_cpu in ("armm0", "armm4") and compiler == "arm-none-eabi-gcc":
+        # A command-line CC would also cross-compile the native syscall generator.
+        with runtime_makefile.open("a") as recipe:
+            recipe.write("\nCC_OPT += -ffreestanding -std=gnu11\n")
     elif runtime_cpu == "riscv32" and compiler.startswith("riscv") and compiler.endswith("-gcc"):
-        # Older library makefiles use a different toolchain prefix from the application rules.
-        assignments.extend((f"CC={compiler}", f"AR={compiler.removesuffix('gcc')}ar"))
+        # The generated syscall Makefile has its own Linux toolchain defaults.
+        prefix = compiler.removesuffix("gcc")
+        assignments.extend((f"CROSS_AS={compiler}", f"CROSS_AR={prefix}ar", f"CROSS_LD={prefix}ld"))
+        recipe = runtime_makefile.read_text().replace("riscv-unknown-elf-", prefix)
+        runtime_makefile.write_text(recipe + "\nCC_OPT += -std=gnu11\n")
+        # Some revisions list two crt0 C sources which were never committed.
+        if "crt0_riscv32.c" in recipe and not (runtime_makefile.parent / "crt0_riscv32.c").exists():
+            assignments.append("OBJ_CRT0=")
+            for name, flags in (("crt0_riscv32.o", []), ("crt0nostdio_riscv32.o", ["-DNOSTDIO"])):
+                command([compiler, "-march=rv32ima", "-mabi=ilp32", *flags, "-c",
+                         HERE / "crt0-riscv32.S", "-o", name], cwd=runtime_makefile.parent, env=profile_env)
     command([make, "-C", work / "Library/libs", "-f", makefile.name, *assignments], env=profile_env)
 
     root = sdk / "sysroots" / runtime_cpu
@@ -306,6 +497,8 @@ fi''')
     tgl = dest / "libs/ld65-tgl6502.cfg"
     if runtime_cpu == "6502" and legacy_tgl.is_file() and not tgl.exists():
         tgl.symlink_to(legacy_tgl.name)
+    if runtime_cpu == "6502":
+        legacy_cc65_configs(source, dest / "libs")
     if not any(
         path.is_file() and path.suffix in (".a", ".lib")
         for path in (dest / "libs").glob("*")
@@ -317,6 +510,8 @@ fi''')
     for path in (library / "tools").iterdir():
         if path.is_file() and os.access(path, os.X_OK) and path.suffix == "":
             shutil.copy2(path, dest / "tools")
+    if runtime_cpu == "riscv32":
+        prepare_riscv_linker(dest, library, compiler, work, env)
     if mode == "sdcc-z80":
         shutil.copy2(driver, dest / "tools")
         (dest / "bin").symlink_to("tools")
@@ -348,8 +543,14 @@ def validate_program(program, info, compiler, legacy_exec16):
         if features is not None and data[3] != features:
             raise Unavailable(f"The executable declares incompatible {cpu} CPU features")
         base = data[4] << 8
+        if cpu == "65c816":
+            length = int.from_bytes(data[6:8], "little") + int.from_bytes(data[8:10], "little")
+            if length != program.stat().st_size:
+                raise Unavailable("The 65C816 text and data sizes do not cover the executable")
     elif cpu == "armm0" and (data[:6] != b"\x7fELF\x01\x01" or data[18:20] != b"\x28\x00"):
         raise Unavailable("The Pico application linker did not produce a 32-bit ARM ELF")
+    elif cpu == "riscv32" and data[:4] != b"\x03\xf0\x01\x08":
+        raise Unavailable("The RISC-V linker did not produce a FUZIX RV32 a.out")
     elif cpu == "68000" and data[:2] != b"\x03\xd0" and not (
         compiler == "m68k-uclinux-gcc" and data.startswith(b"bFLT")
     ):
@@ -422,15 +623,19 @@ def package(source, commit, host, tools, output, make, board=None, retry_from=No
                 user_cpu = info["user_cpu"]
                 if not user_cpu or not NAME.fullmatch(user_cpu):
                     raise Unavailable("The upstream platform does not declare a userspace CPU")
-                rules = rules_for(source, user_cpu)
+                rules = rules_for(source, user_cpu, env)
                 fallback = user_cpu in ("8080", "z80") and fcc_v04 and not (source / "Target/rules.z80").is_file()
                 fixed_0100 = all(load.lower().rstrip("ul") in ("0x100", "0x0100") for load in info["progload"])
-                old_sdcc = user_cpu == "z80" and rules is None and (source / "Library/tools/fcc.c").is_file()
-                if old_sdcc and board == "zx128":
-                    raise Unavailable("The historical ZX128 port requires its own startup code and syscall stubs")
+                # The exec16 eZ80 port includes the standard Z80 syscall entry.
+                # Its dedicated eZ80 crt0 still uses the older FZX1 layout.
+                lowlevel = source / "Kernel/lowlevel-ez80_z80.s"
+                ez80_z80_abi = (user_cpu == "ez80_z80" and not legacy_exec16 and lowlevel.is_file()
+                                and '.include "lowlevel-z80.s"' in lowlevel.read_text())
+                sdcc_cpu = user_cpu == "z80" or (user_cpu == "ez80_z80" and (legacy_exec16 or ez80_z80_abi))
+                old_sdcc = sdcc_cpu and rules is None and (source / "Library/tools/fcc.c").is_file()
                 if old_sdcc and (not fallback or not fixed_0100):
                     mode = "sdcc-z80"
-                    runtime_cpu = "z80"
+                    runtime_cpu = "z80" if ez80_z80_abi else user_cpu
                 elif fallback:
                     mode = "fcc-v04"
                     runtime_cpu = "8080"
@@ -462,6 +667,8 @@ def package(source, commit, host, tools, output, make, board=None, retry_from=No
                 if runtimes[runtime_cpu]:
                     raise Unavailable(f"Runtime {runtime_cpu}: {runtimes[runtime_cpu]}")
                 root = sdk / "sysroots" / runtime_cpu
+                if mode == "sdcc-z80" and board == "zx128" and legacy_exec16:
+                    prepare_zx128(source, root / "Library/libs", work, env)
                 if rules and mode == "upstream" and runtime_cpu not in recipes:
                     (root / "rules.mk").write_text(rules)
                     recipes[runtime_cpu] = rules
